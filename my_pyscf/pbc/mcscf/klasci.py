@@ -1038,11 +1038,17 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
 
     @property
     def translated_states(self):
-        """Return independent CI arrays in cell order after a converged kernel.
+        """Return independent copies of the translated CI arrays."""
+        return self.get_translated_states()
+
+    def get_translated_states(self, *, copy=True):
+        """Return translated products in cell order after a converged kernel.
 
         Each state supplies one 2D CI vector and one alpha/beta count per
         fragment. The translated product phase is carried by the CI vector on
         the destination charge cell. Energies are in Hartree per cell.
+        With copy=False, unchanged CI vectors share read-only storage with the
+        reference. A nontrivial product phase requires one new vector.
         """
         if self.ci is None or not self.converged:
             raise RuntimeError("run a converged charged k-LASCI kernel before translating states")
@@ -1056,8 +1062,12 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
         for target, cell in enumerate(ts.R_indices):
             permutation, phases = klassi_trans.orbital_translation_from_wannier(
                 ts, orbitals, cell - reference)
-            vectors, counts, phase = klassi_trans.translate_product(ci, nelec, permutation, phases)
-            vectors[target] = vectors[target] * phase
+            vectors, counts, phase = klassi_trans.translate_product(
+                ci, nelec, permutation, phases, copy=copy)
+            if abs(phase - 1) > 1e-14:
+                vectors[target] = vectors[target] * phase
+                if not copy:
+                    vectors[target].flags.writeable = False
             states.append(TranslatedChargedState(target, tuple(vectors), counts, self.e_tot))
         return tuple(states)
 

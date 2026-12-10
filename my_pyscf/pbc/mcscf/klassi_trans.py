@@ -7,14 +7,14 @@ from mrh.my_pyscf.pbc.util.transym import TranslationSymm
 from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 
 
-def translate_product(ci, nelec, permutation, orbital_phases=None):
+def translate_product(ci, nelec, permutation, orbital_phases=None, *, copy=True):
     """Translate a fragment-major product, returning (CI, counts, phase).
 
     permutation[f] is the destination of fragment f. orbital_phases[f]
     specifies T|f,p> = phase[f]|permutation[f],p> for every local orbital p.
     The returned scalar includes orbital phases and the fermionic sign needed
     to restore fragment-major order. Input vectors are neither changed nor
-    reused as writable output arrays.
+    reused as writable output arrays. Use copy=False for read-only CI views.
     """
     permutation = np.asarray(permutation)
     nfrags = len(ci)
@@ -42,7 +42,12 @@ def translate_product(ci, nelec, permutation, orbital_phases=None):
     translated_ci = [None] * nfrags
     translated_nelec = np.empty_like(nelec)
     for source, target in enumerate(permutation):
-        translated_ci[target] = np.array(ci[source], copy=True)
+        vector = np.asarray(ci[source])
+        if copy:
+            translated_ci[target] = vector.copy()
+        else:
+            translated_ci[target] = vector.view()
+            translated_ci[target].flags.writeable = False
         translated_nelec[target] = nelec[source]
     return translated_ci, translated_nelec, complex(phase)
 
@@ -69,7 +74,8 @@ def project_translation(ci, nelec_frs, permutation, orbital_phases=None):
     if any(len(row) != nstates for row in ci):
         raise ValueError("ci must contain one vector per fragment and state")
     products = [[row[state] for row in ci] for state in range(nstates)]
-    translated = [translate_product(p, nelec_frs[:, state], permutation, orbital_phases)
+    translated = [translate_product(p, nelec_frs[:, state], permutation,
+                                    orbital_phases, copy=False)
                   for state, p in enumerate(products)]
     overlap = np.empty((nstates, nstates), dtype=complex)
     cross = np.empty_like(overlap)
