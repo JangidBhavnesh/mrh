@@ -127,7 +127,8 @@ def make_charged_states(las, charge, mo_coeff=None, charged_spin=None,
     return states
 
 
-def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0):
+def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0, *,
+                      verbose=lib.logger.WARN):
     """Build complex H and S from single-root LAS product states.
 
     ci[fragment][state] contains a determinant-basis fragment CI matrix;
@@ -135,9 +136,9 @@ def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0):
     total alpha and beta counts and use the same orthonormal orbital set.
     H includes ecore*S and is in full-supercell energy units.
 
-    This general fragment-contraction implementation prioritizes correctness;
-    it visits all one- and two-electron fragment blocks and screens forbidden
-    electron transfers before constructing local transition tensors.
+    The integrals and core energy must define a Hermitian operator. Only one
+    triangle is contracted unless DEBUG verbosity enables independent checks
+    of the reflected elements and the imaginary parts of the diagonal.
     """
     ncas_sub = np.asarray(ncas_sub, dtype=int)
     nelec_frs = np.asarray(nelec_frs)
@@ -167,25 +168,51 @@ def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0):
                 raise ValueError("fragment CI shape or values are invalid")
     offsets = np.concatenate(([0], np.cumsum(ncas_sub)))
     slices = [slice(i, j) for i, j in zip(offsets[:-1], offsets[1:])]
-    ham = np.zeros((nstates, nstates), dtype=complex)
-    ovlp = np.zeros_like(ham)
-    for bra, ket in product(range(nstates), repeat=2):
+    def matrix_element(bra, ket):
         transition = _ProductTransition(
             [row[bra] for row in ci], [row[ket] for row in ci], ncas_sub,
             nelec_frs[:, bra], nelec_frs[:, ket])
-        ovlp[bra, ket] = transition.contract(np.asarray(1.), [])
+        overlap = transition.contract(np.asarray(1.), [])
+        value = 0j
         for p, q in product(range(nfrags), repeat=2):
             block = h1[slices[p], slices[q]]
             for spin in range(2):
-                ham[bra, ket] += transition.contract(
+                value += transition.contract(
                     block, [(p, spin, True, 0), (q, spin, False, 1)])
         for p, q, r, s in product(range(nfrags), repeat=4):
             block = h2[slices[p], slices[q], slices[r], slices[s]]
             for sigma, tau in product(range(2), repeat=2):
-                ham[bra, ket] += .5 * transition.contract(block, [
+                value += .5 * transition.contract(block, [
                     (p, sigma, True, 0), (r, tau, True, 2),
                     (s, tau, False, 3), (q, sigma, False, 1)])
-    return ham + ecore * ovlp, ovlp
+        return value + ecore * overlap, overlap
+
+    ham = np.zeros((nstates, nstates), dtype=complex)
+    ovlp = np.zeros_like(ham)
+    debug = verbose >= lib.logger.DEBUG
+    for bra in range(nstates):
+        for ket in range(bra + 1):
+            value, overlap = matrix_element(bra, ket)
+            if bra == ket:
+                if debug and not np.allclose(
+                        [value.imag, overlap.imag], 0, atol=5e-10, rtol=0):
+                    raise ValueError(
+                        f"Nonreal LASSI diagonal at state {bra}: "
+                        f"Im(H)={value.imag:.3g}, Im(S)={overlap.imag:.3g}")
+                ham[bra, bra], ovlp[bra, bra] = value.real, overlap.real
+                continue
+            if debug:
+                reverse_value, reverse_overlap = matrix_element(ket, bra)
+                if not np.allclose([reverse_value, reverse_overlap],
+                                   [value.conjugate(), overlap.conjugate()],
+                                   atol=1e-9, rtol=1e-10):
+                    raise ValueError(
+                        f"Non-Hermitian LASSI elements for states {bra}, {ket}: "
+                        f"|ΔH|={abs(reverse_value - value.conjugate()):.3g}, "
+                        f"|ΔS|={abs(reverse_overlap - overlap.conjugate()):.3g}")
+            ham[bra, ket], ovlp[bra, ket] = value, overlap
+            ham[ket, bra], ovlp[ket, bra] = value.conjugate(), overlap.conjugate()
+    return ham, ovlp
 
 
 def diagonalize(ham, ovlp):
@@ -320,7 +347,7 @@ class KLASSI(lib.StreamObject):
             [state.get_nelec_frs()[:, 0] for state in self.charged_states], axis=1)
         ecore, h1, h2 = ham_2q(self._las, self.mo_coeff)
         self.ham, self.ovlp = build_hamiltonian(
-            h1, h2, self.ci, self.ncas_sub, self.nelec_frs, ecore)
+            h1, h2, self.ci, self.ncas_sub, self.nelec_frs, ecore, verbose=self.verbose)
         reference_energies = np.asarray([s.e_tot for s in self.charged_states]) * self.nkpts
         if not np.allclose(np.diag(self.ham), reference_energies, atol=1e-8, rtol=1e-10):
             raise RuntimeError("LASSI diagonal does not reproduce the charged LAS energies")
