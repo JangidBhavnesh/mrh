@@ -477,6 +477,32 @@ class KLASSI(lib.StreamObject):
     make_casdm1s = make_rdm1s
     make_casdm1 = make_rdm1
 
+    def make_rdm2s(self, state=0, si=None):
+        """Return active 2-RDM spin blocks in full-supercell Wannier orbitals.
+
+        Axes are (spin, p, q, spin, r, s), as in molecular LASSI.
+        Each element is <p†_sigma r†_tau s_tau q_sigma>.
+        State and SI selection follow make_rdm1s.
+        """
+        return self._make_active_rdm(2, state, si, True).transpose(0, 2, 3, 1, 4, 5)
+
+    def make_rdm2(self, state=0, si=None):
+        """Return the spin-summed active 2-RDM in (p, q, r, s) ordering."""
+        return self._make_active_rdm(2, state, si, False)
+
+    def make_rdm12s(self, state=0, si=None):
+        """Return spin-resolved active 1- and 2-RDMs for the selected state."""
+        return self.make_rdm1s(state, si), self.make_rdm2s(state, si)
+
+    def make_rdm12(self, state=0, si=None):
+        """Return spin-summed active 1- and 2-RDMs for the selected state."""
+        return self.make_rdm1(state, si), self.make_rdm2(state, si)
+
+    make_casdm2s = make_rdm2s
+    make_casdm2 = make_rdm2
+    make_casdm12s = make_rdm12s
+    make_casdm12 = make_rdm12
+
     def spin_square(self, si=None):
         """Return total <S^2> and effective multiplicity for each SI column.
 
