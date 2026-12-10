@@ -187,6 +187,67 @@ class ChargedReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matrix mismatch"):
             klassi._build_translated_matrices(broken, mesh, len(row), True)
 
+    def _explicit_ci(self, lsi, si):
+        vectors = explicit_products(lsi.ci, lsi.ncas_sub, lsi.nelec_frs)
+        return sum(c * v for c, v in zip(si, vectors))
+
+    def test_active_rdm1_matches_complex_fci(self):
+        for symmetry in (False, True):
+            with self.subTest(trans_symm=symmetry):
+                lsi = mcscf.KLASSI(self.las, charge=1, trans_symm=symmetry)
+                with self.assertRaisesRegex(RuntimeError, "run kLASSI"):
+                    lsi.make_rdm1()
+                lsi.kernel()
+                block = lsi.kernel_kpts()[1]
+                si = block["si"]
+                norb = sum(lsi.ncas_sub)
+                nelec = tuple(lsi.nelec_frs[:, 0].sum(axis=0))
+                explicit = self._explicit_ci(lsi, si[:, 0])
+                expected = np.asarray(direct_spin1_cplx.make_rdm1s_py(explicit, norb, nelec))
+                self.assertGreater(np.max(np.abs(expected.imag)), 1e-5)
+                dm1s = lsi.make_rdm1s(si=2j * si[:, 0])
+                np.testing.assert_allclose(dm1s, expected, atol=1e-10, rtol=0)
+                np.testing.assert_allclose(lsi.make_rdm1(si=si), expected.sum(axis=0),
+                                           atol=1e-10, rtol=0)
+                np.testing.assert_allclose(np.trace(dm1s, axis1=-2, axis2=-1), nelec,
+                                           atol=1e-10, rtol=0)
+                explicit = self._explicit_ci(lsi, lsi.si[:, 0])
+                expected = direct_spin1_cplx.make_rdm1s_py(explicit, norb, nelec)
+                np.testing.assert_allclose(lsi.make_casdm1s(), expected, atol=1e-10, rtol=0)
+                with self.assertRaisesRegex(ValueError, "positive norm"):
+                    lsi.make_rdm1(si=np.zeros_like(si))
+                with self.assertRaises(IndexError):
+                    lsi.make_rdm1(state=1, si=si)
+
+    def test_active_rdm2_matches_complex_fci_and_energy(self):
+        for symmetry in (False, True):
+            with self.subTest(trans_symm=symmetry):
+                lsi = mcscf.KLASSI(self.las, charge=-1, trans_symm=symmetry)
+                lsi.kernel()
+                block = lsi.kernel_kpts()[1]
+                si = block["si"]
+                norb = sum(lsi.ncas_sub)
+                nelec = tuple(lsi.nelec_frs[:, 0].sum(axis=0))
+                explicit = self._explicit_ci(lsi, si[:, 0])
+                _, (aa, ab, bb) = direct_spin1_cplx.make_rdm12s(explicit, norb, nelec)
+
+                dm1s, dm2s = lsi.make_casdm12s(si=si)
+                np.testing.assert_allclose(dm2s[0, :, :, 0], aa, atol=1e-10, rtol=0)
+                np.testing.assert_allclose(dm2s[0, :, :, 1], ab, atol=1e-10, rtol=0)
+                np.testing.assert_allclose(dm2s[1, :, :, 0], ab.transpose(2, 3, 0, 1),
+                                           atol=1e-10, rtol=0)
+                np.testing.assert_allclose(dm2s[1, :, :, 1], bb, atol=1e-10, rtol=0)
+                dm1, dm2 = lsi.make_casdm12(si=si)
+                np.testing.assert_allclose(dm1, dm1s.sum(axis=0), atol=1e-10, rtol=0)
+                np.testing.assert_allclose(dm2, dm2s.sum(axis=(0, 3)), atol=1e-10, rtol=0)
+                np.testing.assert_allclose(np.einsum("pqrr->qp", dm2),
+                                           (sum(nelec) - 1) * dm1, atol=1e-10, rtol=0)
+                h0, h1, h2 = klassi.ham_2q(self.las)
+                energy = h0 + np.einsum("pq,qp", h1, dm1)
+                energy += .5 * np.einsum("pqrs,pqrs", h2, dm2)
+                np.testing.assert_allclose(energy, block["e_tot_supercell"][0],
+                                           atol=1e-9, rtol=0)
+
     def test_public_driver(self):
         for charge in (1, -1):
             lsi = mcscf.KLASSI(self.las, charge=charge)

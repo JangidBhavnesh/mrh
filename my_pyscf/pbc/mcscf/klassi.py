@@ -56,7 +56,8 @@ class _ProductTransition:
         return tensor
 
     def contract(self, integrals, operators):
-        """Contract operators (fragment, spin, creation, integral-axis label)."""
+        """Contract operator blocks, or return a transition block if integrals is None."""
+        # Each operator carries (fragment, spin, creation, output axis).
         nelec = self.nelec_ket.copy()
         sign = 1
         # Jordan-Wigner parity follows the occupations at each operator action.
@@ -69,12 +70,17 @@ class _ProductTransition:
             nelec[frag, spin] += 1 if create else -1
         if not np.array_equal(nelec, self.nelec_bra):
             return 0j
-        args = [integrals, list(range(integrals.ndim))]
+        if integrals is None:
+            args = []
+            output = list(range(len(operators)))
+        else:
+            args = [integrals, list(range(integrals.ndim))]
+            output = []
         for frag in range(len(self.norb)):
             local = [(spin, create) for f, spin, create, _ in operators if f == frag]
             labels = [label for f, _, _, label in operators if f == frag]
             args.extend((self.local_tensor(frag, local), labels))
-        return sign * np.einsum(*args, [], optimize=True)
+        return sign * np.einsum(*args, output, optimize=True)
 
 
 def ham_2q(las, mo_coeff=None):
@@ -410,6 +416,92 @@ class KLASSI(lib.StreamObject):
         self.converged = True
         self._finalize()
         return self.e_tot, self.si
+
+    def _rdm_coefficients(self, state, si):
+        if not self.converged:
+            raise RuntimeError("run kLASSI before computing reduced density matrices")
+        if not isinstance(state, (int, np.integer)):
+            raise TypeError("state must be an integer column index")
+        si = np.asarray(self.si if si is None else si)
+        if si.ndim == 1:
+            si = si[:, None]
+        if si.ndim != 2 or si.shape[0] != self.ovlp.shape[0]:
+            raise ValueError("si must have one row per LAS product")
+        if not -si.shape[1] <= state < si.shape[1]:
+            raise IndexError("RDM state index is out of range")
+        coeff = si[:, state]
+        norm = np.vdot(coeff, self.ovlp @ coeff).real
+        if not np.isfinite(norm) or norm <= 0:
+            raise ValueError("RDM state must have a finite positive norm")
+        return coeff / np.sqrt(norm)
+
+    def _make_active_rdm(self, order, state, si, spin_resolved):
+        coeff = self._rdm_coefficients(state, si)
+        nfrags = len(self.ncas_sub)
+        offsets = np.r_[0, np.cumsum(self.ncas_sub)]
+        slices = [slice(start, stop) for start, stop in zip(offsets[:-1], offsets[1:])]
+        spin_shape = (2,) * order if spin_resolved else ()
+        density = np.zeros(spin_shape + (offsets[-1],) * (2 * order), dtype=complex)
+        active = np.flatnonzero(coeff)
+        for bra, ket in product(active, repeat=2):
+            weight = coeff[bra].conjugate() * coeff[ket]
+            transition = _ProductTransition(
+                [row[bra] for row in self.ci], [row[ket] for row in self.ci],
+                self.ncas_sub, self.nelec_frs[:, bra], self.nelec_frs[:, ket])
+            for fragments in product(range(nfrags), repeat=2 * order):
+                orbitals = tuple(slices[f] for f in fragments)
+                for spins in product(range(2), repeat=order):
+                    creators = [(fragments[2*i], spin, True, 2*i)
+                                for i, spin in enumerate(spins)]
+                    annihilators = [(fragments[2*i+1], spins[i], False, 2*i+1)
+                                    for i in reversed(range(order))]
+                    block = transition.contract(None, creators + annihilators)
+                    index = (spins if spin_resolved else ()) + orbitals
+                    density[index] += weight * block
+        return density
+
+    def make_rdm1s(self, state=0, si=None):
+        """Return spin-resolved active 1-RDMs in full-supercell Wannier orbitals.
+
+        The shape is (2, norb, norb) with D[s,p,q] = <q†_s p_s>.
+        Select a full-space root by state, or pass the SI matrix from a
+        momentum block and select a column within it. A single SI vector
+        is also accepted. The state is normalized in the LAS overlap metric.
+        """
+        return self._make_active_rdm(1, state, si, True).swapaxes(-1, -2)
+
+    def make_rdm1(self, state=0, si=None):
+        """Return the spin-summed active 1-RDM; see make_rdm1s."""
+        return self.make_rdm1s(state=state, si=si).sum(axis=0)
+
+    make_casdm1s = make_rdm1s
+    make_casdm1 = make_rdm1
+
+    def make_rdm2s(self, state=0, si=None):
+        """Return active 2-RDM spin blocks in full-supercell Wannier orbitals.
+
+        Axes are (spin, p, q, spin, r, s), as in molecular LASSI.
+        Each element is <p†_sigma r†_tau s_tau q_sigma>.
+        State and SI selection follow make_rdm1s.
+        """
+        return self._make_active_rdm(2, state, si, True).transpose(0, 2, 3, 1, 4, 5)
+
+    def make_rdm2(self, state=0, si=None):
+        """Return the spin-summed active 2-RDM in (p, q, r, s) ordering."""
+        return self._make_active_rdm(2, state, si, False)
+
+    def make_rdm12s(self, state=0, si=None):
+        """Return spin-resolved active 1- and 2-RDMs for the selected state."""
+        return self.make_rdm1s(state, si), self.make_rdm2s(state, si)
+
+    def make_rdm12(self, state=0, si=None):
+        """Return spin-summed active 1- and 2-RDMs for the selected state."""
+        return self.make_rdm1(state, si), self.make_rdm2(state, si)
+
+    make_casdm2s = make_rdm2s
+    make_casdm2 = make_rdm2
+    make_casdm12s = make_rdm12s
+    make_casdm12 = make_rdm12
 
     def spin_square(self, si=None):
         """Return total <S^2> and effective multiplicity for each SI column.
