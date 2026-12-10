@@ -9,6 +9,7 @@ from mrh.my_pyscf.pbc.mcscf.productstate import (
     PBCTransSymmImpureProductStateFCISolver,
 )
 from mrh.my_pyscf.pbc.mcscf.klasci import (
+    PBCLASCIChargedTransSymm,
     PBCLASCINoSymm,
     PBCLASCITransSymm,
     kLASCI,

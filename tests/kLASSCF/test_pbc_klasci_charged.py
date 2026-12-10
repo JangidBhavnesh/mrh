@@ -1,11 +1,13 @@
 """Localized charged LAS sectors, densities, and the one-cell CASCI limit."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from pyscf.pbc import gto, scf
 
 from mrh.my_pyscf.pbc import mcscf
+from mrh.my_pyscf.pbc.mcscf import klasci, klassi, klassi_trans
 
 
 class ChargedKLASCITests(unittest.TestCase):
@@ -75,6 +77,84 @@ class ChargedKLASCITests(unittest.TestCase):
                     self.check_density(las)
                     energies.append(las.e_tot)
             np.testing.assert_allclose(energies[0], energies[1], atol=1e-8)
+
+    def test_translated_products_match_independent_solves(self):
+        solver = klasci.ImpureProductStateFCISolver
+        for charge in (1, -1):
+            with self.subTest(charge=charge):
+                las = self.make_las(charge=charge, ref_cell=2, trans_symm=True)
+                self.assertIsInstance(las, mcscf.PBCLASCIChargedTransSymm)
+                with self.assertRaisesRegex(RuntimeError, "converged"):
+                    _ = las.translated_states
+                with patch.object(solver, "kernel", autospec=True,
+                                  side_effect=solver.kernel) as solve:
+                    las.kernel()
+                    states = las.translated_states
+                solve.assert_called_once()
+                self.assertEqual([state.ref_cell for state in states], [0, 1, 2])
+
+                independent = []
+                for state in states:
+                    other = self.make_las(charge=charge, ref_cell=state.ref_cell,
+                                          trans_symm=False)
+                    self.assertIs(type(other), mcscf.PBCLASCINoSymm)
+                    other.kernel()
+                    self.assertTrue(other.converged)
+                    independent.append(other)
+                    self.assertAlmostEqual(state.e_tot.real, other.e_tot.real, places=9)
+                    np.testing.assert_array_equal(state.nelec, other.nelecas_sub)
+                    for fragment, vector in enumerate(state.ci):
+                        self.assertAlmostEqual(abs(np.vdot(vector, other.ci[fragment][0])),
+                                               1., places=7)
+                        self.assertFalse(np.shares_memory(vector, las.ci[fragment][0]))
+
+                ci = [list(row) for row in zip(*(state.ci for state in states))]
+                counts = np.stack([state.nelec for state in states], axis=1)
+                ts, orbitals = klassi_trans.prepare_orbital_translation(las, las.mo_coeff)
+                permutation, phases = klassi_trans.orbital_translation_from_wannier(
+                    ts, orbitals, (1, 0, 0))
+                translation = klassi_trans.project_translation(ci, counts, permutation, phases)
+                np.testing.assert_allclose(translation["matrix"], np.eye(3)[:, [1, 2, 0]],
+                                           atol=1e-10)
+                ecore, h1, h2 = klassi.ham_2q(las)
+                ham, overlap = klassi.build_hamiltonian(h1, h2, ci, las.ncas_sub, counts, ecore)
+                independent_ci = [[other.ci[f][0] for other in independent]
+                                  for f in range(las.nfrags)]
+                expected_h, expected_s = klassi.build_hamiltonian(
+                    h1, h2, independent_ci, las.ncas_sub, counts, ecore)
+                np.testing.assert_allclose(klassi.diagonalize(ham, overlap)[0],
+                                           klassi.diagonalize(expected_h, expected_s)[0],
+                                           atol=1e-8, rtol=0)
+
+    def test_translated_gamma_and_legacy_flag(self):
+        las = self.make_las(nk=1, charge=1, trans_sym=True)
+        las.kernel()
+        state, = las.translated_states
+        np.testing.assert_allclose(state.ci[0], las.ci[0][0], atol=1e-12)
+        np.testing.assert_array_equal(state.nelec, las.nelecas_sub)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.make_las(charge=1, trans_sym=True, trans_symm=False)
+        with self.assertRaisesRegex(TypeError, "trans_symm must be a boolean"):
+            self.make_las(charge=1, trans_symm=1)
+
+    def test_broken_integral_symmetry_fails_before_solving(self):
+        las = self.make_las(charge=1, trans_symm=True)
+        las.kernel()
+        self.assertTrue(las.converged)
+        h1, ecore = las.h1e_for_cas()
+        h1[0, 0] += 0.1
+        with patch.object(las, "h1e_for_cas", return_value=(h1, ecore)):
+            with patch.object(klasci.ImpureProductStateFCISolver, "kernel") as solve:
+                with self.assertRaisesRegex(ValueError, "h1e fails translation"):
+                    las.kernel()
+            solve.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "converged"):
+            _ = las.translated_states
+
+    def test_translated_products_require_one_local_root(self):
+        las = self.make_las(charge=1, trans_symm=True)
+        with self.assertRaisesRegex(ValueError, "one local CI root"):
+            las.kernel(lroots=np.full((las.nfrags, 1), 2))
 
     def test_gamma_matches_charged_kcasci(self):
         kmf, mo = self.systems[1]
@@ -171,7 +251,6 @@ class ChargedKLASCITests(unittest.TestCase):
             ({"charge": 0.5}, "charge must"),
             ({"charge": 1, "ref_cell": -1}, "ref_cell must be in"),
             ({"charge": 1, "ref_cell": 3}, "ref_cell must be in"),
-            ({"charge": 1, "trans_sym": True}, "trans_sym=False"),
             ({"charge": 1, "charged_spin": 0}, "parity"),
             ({"charge": 1, "charged_spin": 3}, "invalid active electrons"),
             ({"charge": 1, "charged_spin": 1.0}, "charged_spin must"),
