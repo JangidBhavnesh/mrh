@@ -27,8 +27,8 @@ from mrh.my_pyscf.pbc.mcscf.klassi_trans import (
 
 # Build the neutral periodic H2 reference.
 cell = gto.Cell()
-cell.a = np.diag([3., 10., 10.])
-cell.atom = 'H 0 0 0; H .74 0 0'
+cell.a = np.diag([2.8, 10., 10.])
+cell.atom = 'H 0 0 0; H 1.4 0 0'
 cell.basis = '6-31g'
 cell.unit = 'Angstrom'
 cell.precision = 1e-8
@@ -36,7 +36,7 @@ cell.ke_cutoff = 30
 cell.verbose = lib.logger.INFO
 cell.build()
 
-kmesh = (12, 1, 1)
+kmesh = (5, 1, 1)
 kpts = cell.make_kpts(kmesh, wrap_around=True)
 kmf = scf.KRHF(cell, kpts=kpts).density_fit()
 kmf.exxdiv = None
@@ -120,25 +120,22 @@ gap_ev = gap * nist.HARTREE2EV
 
 fig, ax = plt.subplots(figsize=(7, 4.8), constrained_layout=True)
 ax.plot(kx[order], valence_ev[order], 'o-', color='tab:blue',
-        label='Electron removal (valence)')
+        label='VBM')
 ax.plot(kx[order], conduction_ev[order], 's-', color='tab:orange',
-        label='Electron addition (conduction)')
+        label='CBM')
 ax.axhline(0, color='0.6', linewidth=.8, linestyle=':')
 ax.axhline(gap_ev, color='0.6', linewidth=.8, linestyle=':')
-ax.text(.5, gap_ev / 2, f'Finite-mesh gap: {gap_ev:.4f} eV',
+ax.text(.5, gap_ev / 2, f'Band gap: {gap_ev:.4f} eV',
         transform=ax.get_yaxis_transform(), ha='center', va='center')
 ax.set_xticks(kx[order], [r'$\Gamma$' if abs(k) < 1e-10 else f'{k:.3f}'
                           for k in kx[order]])
 ax.set_xlabel(r'Crystal momentum $k_x a / (2\pi)$')
-ax.set_ylabel('Energy relative to valence maximum (eV)')
-ax.set_title(r'Charged kLASSI bands: periodic H$_2$')
-ax.legend(loc='upper center')
+ax.set_ylabel('Energy relative to VBM (eV)')
+ax.legend(loc='best')
 ax.margins(x=.08, y=.2)
 ax.grid(axis='x', alpha=.2)
 
-# Save both a preview and a vector figure without opening a GUI window.
-for suffix in ('.png', '.pdf'):
-    output = Path(Path(__file__).stem + suffix)
-    fig.savefig(output, dpi=180)
-    print('Saved band structure:', output.resolve())
+output = Path(Path(__file__).stem + '.pdf')
+fig.savefig(output, dpi=180)
+print('Saved band structure:', output.resolve())
 plt.close(fig)
