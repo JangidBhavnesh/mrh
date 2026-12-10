@@ -144,6 +144,49 @@ class ChargedReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'did not converge'):
                 klassi.make_charged_states(self.las, 1)
 
+    def test_translation_path_matches_independent_momenta(self):
+        for charge, verbose in ((1, 0), (-1, 5)):
+            with self.subTest(charge=charge):
+                full = mcscf.KLASSI(self.las, charge=charge)
+                full.kernel()
+                translated = mcscf.KLASSI(self.las, charge=charge, trans_symm=True)
+                translated.verbose = verbose
+                translated.kernel()
+                reference, = translated.charged_states
+                for row in translated.ci:
+                    for ci in row:
+                        self.assertFalse(ci.flags.writeable)
+                self.assertTrue(np.shares_memory(translated.ci[0][1], reference.ci[2][0]))
+                np.testing.assert_allclose(translated.e_tot, full.e_tot, atol=1e-8, rtol=0)
+                np.testing.assert_allclose(translated.s2, full.s2, atol=1e-10, rtol=0)
+                for actual, expected in zip(translated.kernel_kpts(), full.kernel_kpts()):
+                    np.testing.assert_allclose(actual['e_tot'], expected['e_tot'],
+                                               atol=1e-8, rtol=0)
+
+    def test_translated_matrix_build_counts_and_debug_check(self):
+        mesh = (2, 3, 1)
+        cells = np.array(list(np.ndindex(mesh)))
+        row = np.array([1., 2+3j, 2-3j, 4., 5+6j, 5-6j])
+
+        def element(bra, ket):
+            delta = tuple((cells[ket] - cells[bra]) % mesh)
+            return row[np.ravel_multi_index(delta, mesh)], float(bra == ket)
+
+        for debug, calls in ((False, 4), (True, 40)):
+            contract = mock.Mock(side_effect=element)
+            ham, overlap = klassi._build_translated_matrices(contract, mesh, len(row), debug)
+            self.assertEqual(contract.call_count, calls)
+            np.testing.assert_array_equal(ham[0], row)
+            np.testing.assert_array_equal(ham, ham.conj().T)
+            np.testing.assert_array_equal(overlap, np.eye(len(row)))
+
+        def broken(bra, ket):
+            h, overlap = element(bra, ket)
+            return h + (bra == ket == 1), overlap
+
+        with self.assertRaisesRegex(ValueError, "matrix mismatch"):
+            klassi._build_translated_matrices(broken, mesh, len(row), True)
+
     def test_public_driver(self):
         for charge in (1, -1):
             lsi = mcscf.KLASSI(self.las, charge=charge)
