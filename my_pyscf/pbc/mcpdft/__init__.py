@@ -291,3 +291,8 @@ def kLASSCFPDFT(klas, ot, **kwargs):
 
 KLASCI = kLASCIPDFT
 KLASSCF = kLASSCFPDFT
+
+
+from mrh.my_pyscf.pbc.mcpdft.klassipdft import kLASSIPDFT
+
+KLASSI = kLASSIPDFT
