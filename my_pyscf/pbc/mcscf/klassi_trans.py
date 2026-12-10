@@ -97,20 +97,30 @@ def orbital_translation(lsi, translation, tol=1e-8):
     in this first implementation. Doubly occupied frozen-core bands contribute
     unit total translation phase on the supported unshifted complete meshes.
     """
-    translation = np.asarray(translation)
-    if translation.shape != (3,) or not np.issubdtype(translation.dtype, np.integer):
-        raise ValueError("translation must contain three integer lattice indices")
-    las = lsi._las
+    ts, orbitals = prepare_orbital_translation(lsi._las, lsi.mo_coeff, tol)
+    return orbital_translation_from_wannier(ts, orbitals, translation, tol)
+
+
+def prepare_orbital_translation(las, mo_coeff, tol=1e-8):
+    """Prepare the finite lattice and active Wannier orbitals for translations."""
     mesh = np.asarray(las.kmesh)
     ts = TranslationSymm(las.cell, mesh, kpts=las.kpts)
     grid = las.cell.get_scaled_kpts(las.kpts) * mesh
     if (not np.allclose(grid, np.rint(grid), atol=tol, rtol=0)
             or len(set(map(tuple, np.mod(np.rint(grid).astype(int), mesh)))) != ts.ncell):
         raise NotImplementedError("LAS translations require a complete unshifted Gamma-centered mesh")
+    active = mo_coeff[:, :, las.ncore:las.ncore + las.ncas]
+    orbitals = get_wannier_orbs(las._scf, las.kmesh, active)[0]
+    return ts, orbitals
+
+
+def orbital_translation_from_wannier(ts, orbitals, translation, tol=1e-8):
+    """Compute the cell permutation and scalar phases from prepared orbitals."""
+    translation = np.asarray(translation)
+    if translation.shape != (3,) or not np.issubdtype(translation.dtype, np.integer):
+        raise ValueError("translation must contain three integer lattice indices")
     permutation = np.array([ts.R_to_i[ts.mod_index(r + translation)] for r in ts.R_indices])
     source_rows = np.argsort(permutation)
-    active = lsi.mo_coeff[:, :, las.ncore:las.ncore + las.ncas]
-    orbitals = get_wannier_orbs(las._scf, las.kmesh, active)[0]
     phases = np.empty(ts.ncell, dtype=complex)
     for source, target in enumerate(permutation):
         translated = orbitals[source_rows, :, source, :]
