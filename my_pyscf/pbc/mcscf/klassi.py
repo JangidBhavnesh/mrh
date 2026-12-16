@@ -148,6 +148,14 @@ def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0, *,
     triangle is contracted unless DEBUG verbosity enables independent checks
     of the reflected elements and the imaginary parts of the diagonal.
     """
+    matrix_element, nstates = _product_matrix_elements(h1, h2, ci, ncas_sub, nelec_frs, ecore)
+    debug = verbose >= lib.logger.DEBUG
+    if _translation_mesh is not None:
+        return _build_translated_matrices(matrix_element, _translation_mesh, nstates, debug)
+    return _build_full_matrices(matrix_element, nstates, debug)
+
+
+def _product_matrix_elements(h1, h2, ci, ncas_sub, nelec_frs, ecore):
     ncas_sub = np.asarray(ncas_sub, dtype=int)
     nelec_frs = np.asarray(nelec_frs)
     if (nelec_frs.ndim != 3 or nelec_frs.shape[0] != len(ncas_sub)
@@ -196,10 +204,10 @@ def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0, *,
                     (s, tau, False, 3), (q, sigma, False, 1)])
         return value + ecore * overlap, overlap
 
-    debug = verbose >= lib.logger.DEBUG
-    if _translation_mesh is not None:
-        return _build_translated_matrices(matrix_element, _translation_mesh, nstates, debug)
+    return matrix_element, nstates
 
+
+def _build_full_matrices(matrix_element, nstates, debug):
     ham = np.zeros((nstates, nstates), dtype=complex)
     ovlp = np.zeros_like(ham)
     for bra in range(nstates):
