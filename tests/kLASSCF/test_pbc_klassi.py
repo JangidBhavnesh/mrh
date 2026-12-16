@@ -163,6 +163,32 @@ class ChargedReferenceTests(unittest.TestCase):
                     np.testing.assert_allclose(actual['e_tot'], expected['e_tot'],
                                                atol=1e-8, rtol=0)
 
+    def test_converged_charged_reference_is_used_directly(self):
+        for charge in (1, -1):
+            with self.subTest(charge=charge):
+                reference = mcscf.KLASCI(
+                    self.las._scf, self.las.ncas, self.las.nelecas,
+                    kmesh=self.las.kmesh, charge=charge, ref_cell=2,
+                )
+                reference.kernel(self.las.mo_coeff.copy())
+                self.assertTrue(reference.converged)
+                si = mcscf.KLASSI(reference)
+                with mock.patch.object(klassi, "make_charged_states") as solve:
+                    si.kernel()
+                solve.assert_not_called()
+                self.assertEqual(si.charged_states, [reference])
+                np.testing.assert_array_equal(si.mo_coeff, reference.mo_coeff)
+                np.testing.assert_allclose(
+                    si.ham.diagonal(), reference.nkpts * reference.e_tot, atol=1e-9,
+                )
+                results = si.kernel_kpts()
+                self.assertEqual([len(block["e_tot"]) for block in results], [1, 1, 1])
+                expected = mcscf.KLASSI(self.las, charge=charge, trans_symm=True)
+                expected.kernel()
+                for actual, baseline in zip(results, expected.kernel_kpts()):
+                    np.testing.assert_allclose(actual["e_tot"], baseline["e_tot"],
+                                               atol=1e-8, rtol=0)
+
     def test_translated_matrix_build_counts_and_debug_check(self):
         mesh = (2, 3, 1)
         cells = np.array(list(np.ndindex(mesh)))

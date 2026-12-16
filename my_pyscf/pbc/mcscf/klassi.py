@@ -315,23 +315,28 @@ class KLASSI(lib.StreamObject):
     """Charged periodic LAS state interaction in common, fixed orbitals.
 
     Args:
-        las: Neutral single-root kLASCI or kLASSCF object defining orbitals,
-            fragment sectors, and convergence settings for the charged solves.
+        las: Neutral reference defining the charged solves, or a converged
+            charged kLASCI or kLASSCF reference to translate directly.
         charge: +1 (one hole) or -1 (one added electron) across the full mesh.
+            Defaults to +1 for a neutral reference or the charge of a charged one.
         charged_spin: N_alpha - N_beta on the charged fragment; defaults as
             in KLASCI. This is not the total supercell spin projection.
         charged_spin_mult: Charged-fragment 2S+1, as in KLASCI.
-        trans_symm: Solve a single charged product and build H/S by translating
-            its matrix elements. DEBUG independently contracts every element.
+        trans_symm: Build H/S by translating one charged product. This is
+            the default for charged references. DEBUG contracts every element.
 
-    By default kernel() optimizes one charged LAS product for every cell,
+    For a neutral reference with trans_symm=False, kernel() solves one product per cell,
     then diagonalizes their full state-interaction matrix. kernel_kpts()
     subsequently checks translation symmetry and solves total-momentum blocks.
-    One local root per fragment and one charged channel are supported initially.
+    A converged charged kLASCI or kLASSCF reference supplies the orbitals
+    and CI directly. Its product is translated to every cell in the same
+    orbital basis.
+
+    One local root per fragment and one charged channel are supported.
 
     Results:
         charged_states: Independently solved KLASCI objects in reference-cell
-            order. With trans_symm=True this contains only the cell-zero solver;
+            order. With trans_symm=True this contains one reference solver;
             ci and nelec_frs still include every translated product.
         ci, nelec_frs: Fragment CI vectors and counts, indexed [fragment][state].
         ham, ovlp: Full-supercell Hamiltonian and overlap in the product basis.
@@ -353,16 +358,33 @@ class KLASSI(lib.StreamObject):
              'nelec_frs', 'ham', 'ovlp', 'e_tot', 'e_tot_supercell', 'si',
              's2', 'spin_multiplicity', 'k_results', 'converged'}
 
-    def __init__(self, las, charge=1, charged_spin=None, charged_spin_mult=None, *,
-                 trans_symm=False):
+    def __init__(self, las, charge=None, charged_spin=None, charged_spin_mult=None,
+                 *, trans_symm=None):
         if not isinstance(las, PBCLASCINoSymm):
-            raise TypeError("KLASSI requires a neutral kLASCI or kLASSCF object")
+            raise TypeError("KLASSI requires a kLASCI or kLASSCF object")
+        reference_charge = getattr(las, 'charge', 0)
+        if charge is None:
+            charge = reference_charge or 1
         if not isinstance(charge, (int, np.integer)) or charge not in (-1, 1):
             raise ValueError("charged kLASSI requires charge +1 or -1")
+        if trans_symm is None:
+            trans_symm = bool(reference_charge)
         if not isinstance(trans_symm, (bool, np.bool_)):
             raise TypeError("trans_symm must be a boolean")
+        if reference_charge:
+            if not trans_symm:
+                raise ValueError("a charged LAS reference requires trans_symm=True")
+            if charge != reference_charge:
+                raise ValueError("charge must match the charged LAS reference")
+            if ((charged_spin is not None and charged_spin != las.charged_spin)
+                    or (charged_spin_mult is not None
+                        and charged_spin_mult != las.charged_spin_mult)):
+                raise ValueError("charged spin must match the charged LAS reference")
+            charged_spin = las.charged_spin
+            charged_spin_mult = las.charged_spin_mult
         self.trans_symm = bool(trans_symm)
         self._las = las
+        self._use_charged_reference = bool(reference_charge)
         self.charge = int(charge)
         self.charged_spin = charged_spin
         self.charged_spin_mult = charged_spin_mult
@@ -388,12 +410,22 @@ class KLASSI(lib.StreamObject):
         self.e_tot = self.e_tot_supercell = None
         self.s2 = self.spin_multiplicity = None
         self.k_results = None
-        if mo_coeff is not None:
-            self.mo_coeff = np.array(mo_coeff, copy=True)
-        self.charged_states = make_charged_states(
-            self._las, self.charge, mo_coeff=self.mo_coeff,
-            charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
-            trans_symm=self.trans_symm)
+        if self._use_charged_reference:
+            reference = self._las
+            if (reference.charge, reference.charged_spin, reference.charged_spin_mult) != (
+                    self.charge, self.charged_spin, self.charged_spin_mult):
+                raise ValueError("the charged LAS sector changed after constructing kLASSI")
+            if mo_coeff is not None and not np.array_equal(mo_coeff, reference.mo_coeff):
+                raise ValueError("orbitals must match the optimized charged LAS reference")
+            self.mo_coeff = np.array(reference.mo_coeff, copy=True)
+            self.charged_states = [reference]
+        else:
+            if mo_coeff is not None:
+                self.mo_coeff = np.array(mo_coeff, copy=True)
+            self.charged_states = make_charged_states(
+                self._las, self.charge, mo_coeff=self.mo_coeff,
+                charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
+                trans_symm=self.trans_symm)
         if self.trans_symm:
             states = self.charged_states[0].get_translated_states(copy=False)
             self.ci = [list(row) for row in zip(*(state.ci for state in states))]
