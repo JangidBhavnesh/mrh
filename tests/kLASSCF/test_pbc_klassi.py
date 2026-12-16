@@ -104,6 +104,32 @@ class ChargedReferenceTests(unittest.TestCase):
         cls.las.mo_coeff = cls.las.localize_init_guess(
             ['H 1s'], mo_coeff=np.asarray(kmf.mo_coeff))
 
+    def test_neutral_ct_singlets_and_momentum_blocks(self):
+        neutral = mcscf.KLASCI(self.las._scf, 2, (1, 1), kmesh=(3, 1, 1))
+        neutral.kernel(self.las.mo_coeff.copy())
+        self.assertTrue(neutral.converged)
+        full = mcscf.KLASSINeutralCT(neutral)
+        reduced = mcscf.KLASSINeutralCT(neutral, trans_symm=True)
+        full.kernel()
+        reduced.kernel()
+
+        self.assertEqual(full.ham.shape, (7, 7))
+        self.assertEqual([r['ham'].shape[0] for r in reduced.k_results], [3, 2, 2])
+        self.assertEqual(len(full.ct_states), 6)
+        self.assertEqual(len(reduced.ct_states), 2)
+        np.testing.assert_allclose(full.e_tot, reduced.e_tot, rtol=0, atol=1e-8)
+        np.testing.assert_allclose(full.ovlp, np.eye(7), atol=1e-10)
+        self.assertAlmostEqual(full.ham[0, 0].real / neutral.nkpts, neutral.e_tot.real)
+        self.assertLess(full.e_tot[0], neutral.e_tot.real)
+
+        for state, (hole, particle) in zip(full.ct_states, full.pairs):
+            components = full._singlet_components(state, hole, particle)
+            ci, counts, weights = zip(*components)
+            vectors = explicit_products(list(zip(*ci)), state.ncas_sub, np.stack(counts, axis=1))
+            singlet = sum(weight * vector for weight, vector in zip(weights, vectors))
+            spin_residual = spin_op.contract_ss0(singlet, sum(state.ncas_sub), (3, 3))
+            np.testing.assert_allclose(spin_residual, 0, atol=1e-10)
+
     def test_independent_states_and_diagonal_energies(self):
         before = self.las.mo_coeff.copy()
         h0, h1, h2 = klassi.ham_2q(self.las)
