@@ -745,6 +745,37 @@ class PBCLASCINoSymm(casci.PBCCASCI, LASCINoSymm):
         self._require_charged("charged_spin_mult")
         self._init_local_charge(self.charge, self.ref_cell, self.charged_spin, value)
 
+    def get_translated_states(self, *, copy=True):
+        """Return translated products in cell order after a converged kernel.
+
+        Each state supplies one 2D CI vector and one alpha/beta count per
+        fragment. The translated product phase is carried by the CI vector on
+        the destination charge cell. Energies are in Hartree per cell.
+        With copy=False, unchanged CI vectors share read-only storage with the
+        reference. A nontrivial product phase requires one new vector.
+        """
+        self._require_charged("get_translated_states")
+        if self.ci is None or not self.converged:
+            raise RuntimeError("run a converged charged LAS kernel before translating states")
+        ci = [fragment[0] for fragment in self.ci]
+        if self.nroots != 1 or any(vector.ndim != 2 for vector in ci):
+            raise ValueError("charged translations require a single LAS product root")
+        nelec = self.get_nelec_frs()[:, 0]
+        ts, orbitals = klassi_trans.prepare_orbital_translation(self, self.mo_coeff)
+        reference = ts.R_indices[self.ref_cell]
+        states = []
+        for target, cell in enumerate(ts.R_indices):
+            permutation, phases = klassi_trans.orbital_translation_from_wannier(
+                ts, orbitals, cell - reference)
+            vectors, counts, phase = klassi_trans.translate_product(
+                ci, nelec, permutation, phases, copy=copy)
+            if abs(phase - 1) > 1e-14:
+                vectors[target] = vectors[target] * phase
+                if not copy:
+                    vectors[target].flags.writeable = False
+            states.append(TranslatedChargedState(target, tuple(vectors), counts, self.e_tot))
+        return tuple(states)
+
     def _init_fcibox(self, smult, nelec):
         '''
         Initialize a FCI box for a given spin multiplicity and electron count.
@@ -1040,36 +1071,6 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
     def translated_states(self):
         """Return independent copies of the translated CI arrays."""
         return self.get_translated_states()
-
-    def get_translated_states(self, *, copy=True):
-        """Return translated products in cell order after a converged kernel.
-
-        Each state supplies one 2D CI vector and one alpha/beta count per
-        fragment. The translated product phase is carried by the CI vector on
-        the destination charge cell. Energies are in Hartree per cell.
-        With copy=False, unchanged CI vectors share read-only storage with the
-        reference. A nontrivial product phase requires one new vector.
-        """
-        if self.ci is None or not self.converged:
-            raise RuntimeError("run a converged charged k-LASCI kernel before translating states")
-        ci = [fragment[0] for fragment in self.ci]
-        if self.nroots != 1 or any(vector.ndim != 2 for vector in ci):
-            raise ValueError("charged translations require a single LAS product root")
-        nelec = self.get_nelec_frs()[:, 0]
-        ts, orbitals = klassi_trans.prepare_orbital_translation(self, self.mo_coeff)
-        reference = ts.R_indices[self.ref_cell]
-        states = []
-        for target, cell in enumerate(ts.R_indices):
-            permutation, phases = klassi_trans.orbital_translation_from_wannier(
-                ts, orbitals, cell - reference)
-            vectors, counts, phase = klassi_trans.translate_product(
-                ci, nelec, permutation, phases, copy=copy)
-            if abs(phase - 1) > 1e-14:
-                vectors[target] = vectors[target] * phase
-                if not copy:
-                    vectors[target].flags.writeable = False
-            states.append(TranslatedChargedState(target, tuple(vectors), counts, self.e_tot))
-        return tuple(states)
 
 
 class PBCLASCITransSymm(PBCLASCINoSymm):
