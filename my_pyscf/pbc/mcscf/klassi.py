@@ -25,6 +25,23 @@ def _apply_local(ci, norb, nelec, spin, create, orbital):
             + 1j * operation(ci.imag, norb, nelec, orbital))
 
 
+def _apply_local_operator_strings(ci, norb, nelec, operators):
+    """Apply operators in action order, keeping one CI vector per orbital tuple."""
+    nelec = nelec.copy()
+    vectors = np.asarray(ci).reshape(1, *ci.shape)
+    for spin, create in operators:
+        if (create and nelec[spin] == norb) or (not create and nelec[spin] == 0):
+            return None
+        counts = tuple(nelec)
+        vectors = np.stack([
+            _apply_local(vector, norb, counts, spin, create, orbital)
+            for vector in vectors
+            for orbital in range(norb)
+        ])
+        nelec[spin] += 1 if create else -1
+    return vectors.reshape(len(vectors), -1)
+
+
 class _ProductTransition:
     """Cache fragment transition tensors for one bra/ket product pair."""
 
@@ -40,18 +57,20 @@ class _ProductTransition:
         if key in self.cache:
             return self.cache[key]
         norb = self.norb[frag]
-        tensor = np.zeros((norb,) * len(operators), dtype=complex)
-        for orbitals in np.ndindex(tensor.shape):
-            ci = self.ket[frag]
-            nelec = self.nelec_ket[frag].copy()
-            for (spin, create), orbital in reversed(list(zip(operators, orbitals))):
-                if (create and nelec[spin] == norb) or (not create and nelec[spin] == 0):
-                    ci = None
-                    break
-                ci = _apply_local(ci, norb, tuple(nelec), spin, create, orbital)
-                nelec[spin] += 1 if create else -1
-            if ci is not None:
-                tensor[orbitals] = np.vdot(self.bra[frag], ci)
+        nops = len(operators)
+        split = nops // 2
+        # Meet in the middle: apply the adjoint of the left operator string
+        # to the bra and the right string to the ket. Each vector is reused
+        # for every orbital combination on the opposite side.
+        bra_ops = tuple((spin, not create) for spin, create in operators[:split])
+        ket_ops = tuple(reversed(operators[split:]))
+        left = _apply_local_operator_strings(self.bra[frag], norb, self.nelec_bra[frag], bra_ops)
+        right = _apply_local_operator_strings(self.ket[frag], norb, self.nelec_ket[frag], ket_ops)
+        if left is None or right is None:
+            tensor = np.zeros((norb,) * nops, dtype=complex)
+        else:
+            axes = (*range(split), *range(nops - 1, split - 1, -1))
+            tensor = (left.conj() @ right.T).reshape((norb,) * nops).transpose(axes)
         self.cache[key] = tensor
         return tensor
 
@@ -483,20 +502,37 @@ class KLASSI(lib.StreamObject):
         spin_shape = (2,) * order if spin_resolved else ()
         density = np.zeros(spin_shape + (offsets[-1],) * (2 * order), dtype=complex)
         active = np.flatnonzero(coeff)
-        for bra, ket in product(active, repeat=2):
+        changes = {
+            (bra, ket): tuple((self.nelec_frs[:, bra] - self.nelec_frs[:, ket]).ravel())
+            for bra, ket in product(active, repeat=2)
+        }
+        # Every transition with the same change in fragment occupations has the
+        # same candidate operator blocks. Screen these once for the entire root.
+        blocks_by_change = {change: [] for change in changes.values()}
+        for fragments in product(range(nfrags), repeat=2 * order):
+            orbitals = tuple(slices[f] for f in fragments)
+            for spins in product(range(2), repeat=order):
+                change = [0] * (2 * nfrags)
+                for i, spin in enumerate(spins):
+                    change[2 * fragments[2*i] + spin] += 1
+                    change[2 * fragments[2*i+1] + spin] -= 1
+                candidates = blocks_by_change.get(tuple(change))
+                if candidates is None:
+                    continue
+                creators = [(fragments[2*i], spin, True, 2*i)
+                            for i, spin in enumerate(spins)]
+                annihilators = [(fragments[2*i+1], spins[i], False, 2*i+1)
+                                for i in reversed(range(order))]
+                index = (spins if spin_resolved else ()) + orbitals
+                candidates.append((index, creators + annihilators))
+        for (bra, ket), change in changes.items():
             weight = coeff[bra].conjugate() * coeff[ket]
             transition = _ProductTransition(
                 [row[bra] for row in self.ci], [row[ket] for row in self.ci],
                 self.ncas_sub, self.nelec_frs[:, bra], self.nelec_frs[:, ket])
-            for fragments in product(range(nfrags), repeat=2 * order):
-                orbitals = tuple(slices[f] for f in fragments)
-                for spins in product(range(2), repeat=order):
-                    creators = [(fragments[2*i], spin, True, 2*i)
-                                for i, spin in enumerate(spins)]
-                    annihilators = [(fragments[2*i+1], spins[i], False, 2*i+1)
-                                    for i in reversed(range(order))]
-                    block = transition.contract(None, creators + annihilators)
-                    index = (spins if spin_resolved else ()) + orbitals
+            for index, operators in blocks_by_change[change]:
+                block = transition.contract(None, operators)
+                if not np.isscalar(block):
                     density[index] += weight * block
         return density
 
