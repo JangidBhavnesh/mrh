@@ -43,9 +43,13 @@ from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 
 
 def make_n2(kmesh=(3, 1, 1)):
-    """N2 with four active pi orbitals and five core orbitals per cell."""
+    """N2 with four active pi orbitals and five core orbitals per cell.
+
+    The cell is short along y, so that py and pz differ. Otherwise the charge
+    could occupy either one and the charged state would not be unique.
+    """
     cell = gto.Cell()
-    cell.a = np.diag([4.0, 10.0, 10.0])
+    cell.a = np.diag([4.0, 3.5, 10.0])
     cell.atom = "N 0 0 0; N 1.2 0 0"
     cell.basis = "sto-3g"
     cell.unit = "Angstrom"
@@ -60,6 +64,12 @@ def make_n2(kmesh=(3, 1, 1)):
     las = mcscf.KLASCI(kmf, 4, (2, 2), kmesh=kmesh)
     las.mo_coeff = np.asarray(las.localize_init_guess(labels, mo_coeff=np.asarray(
         avas.kernel(kmf, labels, minao=cell.basis)[2])), dtype=complex)
+    # Use the same mixing of the active orbitals at every k-point.
+    aos = cell.search_ao_label(labels)
+    active = slice(las.ncore, las.ncore + 4)
+    for c, s in zip(las.mo_coeff, np.asarray(kmf.get_ovlp())):
+        u, _, vh = linalg.svd(c[:, active].conj().T @ s[:, aos])
+        c[:, active] = c[:, active] @ (u @ vh)
     las.max_cycle_macro = 200
     return las
 
