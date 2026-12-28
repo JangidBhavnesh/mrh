@@ -22,11 +22,13 @@
    - `tcm2` and `h2_prime` reduce to n⁴ blocks (checked against the full tensors).
    - Uses `SummedERIs`: `ppaa` summed over one momentum, and density-fitting factors in place of `papa`/`paap`. No nk³ files.
    - Gate: all nine `hessian` entries pass.
-5. [ ] **Optimizer**
-   - Move the full-H2 calls in `kernel` (`ci_cycle`, `_fixed_ci_energies`, Hessian diagonal) behind small overridable methods; old results must not change.
+5. [x] **Optimizer**
+   - `kernel` is shared with the old class. Its full-tensor calls (integrals, densities, `ci_cycle`, `_fixed_ci_energies`) use a method of the klas object if it has one.
+   - One CI problem is solved per macroiteration and shared by all cells.
+   - The Hessian diagonal is exact and needs no Hessian-vector products for the active-active part.
    - Gate: `--full` passes, and the existing `tests/kLASSCF` tests still pass.
 6. [ ] **Memory of the nk² integrals** (`SummedERIs`, built in step 4, is held in RAM)
-   - Respect `max_memory` (spill to disk if needed); keep the nk² slices the Hessian diagonal needs.
+   - Respect `max_memory` (spill to disk if needed).
    - Gate: same checks, plus peak memory and time against the old class at growing nk.
 7. [ ] **Large run and downstream**
    - Try 3x3x3 with 10 active orbitals per cell and record peak memory.
@@ -34,4 +36,4 @@
 
 **Main risks:** missed symmetry breaking (check final states with the old class on small meshes).
 
-**Order:** energy, gradient and Hessian-vector products no longer need nk³ files. The Hessian diagonal (step 5) is the last quantity that uses them.
+**Status:** no step of the optimization uses nk³ integrals or (nk·ncas)⁴ tensors any more.
