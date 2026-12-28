@@ -38,6 +38,31 @@ def fragment_cumulant(casdm1s, casdm2):
     return cascm2
 
 
+def fragment_potential(casdm1s, h2frag):
+    """Mean field of the active electrons of one cell, (2, ncas, ncas)."""
+    coulomb = np.tensordot(casdm1s.sum(axis=0), h2frag, axes=((0, 1), (2, 3)))
+    exchange = np.tensordot(casdm1s, h2frag, axes=((1, 2), (2, 1)))
+    return coulomb - exchange
+
+
+def generalized_fock(h1s, paaa, casdm1s, cascm2, ncore, include_core=True):
+    """F(k) = sum_s h_s(k) D_s + paaa(k) * cumulant / nk, in Bloch MOs.
+
+    casdm1s and cascm2 belong to one cell, paaa comes from build_summed_paaa.
+    Only the core and active columns are nonzero.
+    """
+    nkpts, ncas = h1s.shape[1], casdm1s.shape[1]
+    core, active = slice(ncore), slice(ncore, ncore + ncas)
+    fock = np.zeros(h1s.shape[1:], dtype=complex)
+    if include_core:
+        fock[:, :, core] = h1s[:, :, :, core].sum(axis=0)
+    # casdm1s is <p^+ q>; F = h D uses the density <q^+ p>.
+    fock[:, :, active] = np.einsum("skpq,srq->kpr", h1s[:, :, :, active], casdm1s)
+    fock[:, :, active] += np.tensordot(
+        paaa, cascm2, axes=((2, 3, 4), (1, 2, 3))) / nkpts
+    return fock
+
+
 class TransSymmActiveRotationMap:
     """Real coordinates of the active rotations that mix different cells.
 
@@ -245,9 +270,45 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         h1 = np.einsum("kup,skuv,kvq->spq", mo_cas.conj(),
                        self.get_hcore() + veff_kpts, mo_cas,
                        optimize=True) / self.nkpts
-        coulomb = np.tensordot(casdm1s.sum(axis=0), h2frag, axes=((0, 1), (2, 3)))
-        exchange = np.tensordot(casdm1s, h2frag, axes=((1, 2), (2, 1)))
-        return h1 - coulomb + exchange
+        return h1 - fragment_potential(casdm1s, h2frag)
+
+    def contract_h_frag(self, h1frag, h2frag, c):
+        """Apply a one-cell Hamiltonian to a determinant CI vector."""
+        box = self.fciboxes[self.ref_cell]
+        norb, nelec = self.ncas, self.nelecas_sub[self.ref_cell]
+        absorbed = box.states_absorb_h1e(h1frag[None], h2frag, norb, nelec, 0.5)
+        return box.states_contract_2e(
+            absorbed, [c], norb, nelec,
+            link_index=box.states_gen_linkstr(norb, nelec, False))[0]
+
+    def make_ref_tdm1s_cm2(self, c0, c1):
+        """First-order change of the one-cell 1-RDM and cumulant for c0 + c1.
+
+        Any component of c1 along c0 is removed. Returns arrays with the
+        conventions of make_ref_casdm12 and fragment_cumulant.
+        """
+        c1 = c1 - np.vdot(c0, c1) * c0
+        box = self.fciboxes[self.ref_cell]
+        solver = box.fcisolvers[0]
+        norb = self.ncas
+        nelec = box._get_nelec(solver, self.nelecas_sub[self.ref_cell])
+        link = box.states_gen_linkstr(norb, self.nelecas_sub[self.ref_cell], False)
+        tdm1s, tdm2s = solver.trans_rdm12s(
+            c1, c0, norb, nelec, link_index=link[0])
+        # As for casdm1s, the transpose gives <p^+ q>.
+        tdm1s = np.asarray(tdm1s).swapaxes(-1, -2)
+        tdm1s = tdm1s + tdm1s.conj().swapaxes(-1, -2)
+        tdm2 = sum(np.asarray(block) for block in tdm2s) / 2.0
+        tdm2 = tdm2 + tdm2.conj().transpose(1, 0, 3, 2)
+        tdm2 = tdm2 + tdm2.transpose(2, 3, 0, 1)
+
+        casdm1s = self.states_make_casdm1s_sub(ci=[[c0]])[0][0]
+        product = np.multiply.outer(casdm1s.sum(axis=0), tdm1s.sum(axis=0))
+        tcm2 = tdm2 - product - product.transpose(2, 3, 0, 1)
+        for dm, tdm in zip(casdm1s, tdm1s):
+            product = np.multiply.outer(dm, tdm).transpose(0, 3, 2, 1)
+            tcm2 += product + product.transpose(2, 3, 0, 1)
+        return tdm1s, tcm2
 
     def get_grad_ci(self, mo_coeff=None, ci=None, veff_kpts=None, h2frag=None):
         """CI gradient 2(H - E)c in determinants, as a list over cells.
@@ -266,13 +327,7 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         if h2frag is None:
             h2frag = self.get_h2frag(mo_coeff)
         h1frag = self.get_h1frag(mo_coeff, casdm1s, veff_kpts, h2frag)
-
-        box = self.fciboxes[self.ref_cell]
-        norb, nelec = self.ncas, self.nelecas_sub[self.ref_cell]
-        absorbed = box.states_absorb_h1e(h1frag[None], h2frag, norb, nelec, 0.5)
-        hc = box.states_contract_2e(
-            absorbed, [c], norb, nelec,
-            link_index=box.states_gen_linkstr(norb, nelec, False))[0]
+        hc = self.contract_h_frag(h1frag, h2frag, c)
         gradient = 2.0 * (hc - np.vdot(c, hc) * c)
         gradient.setflags(write=False)
         return [[gradient] for _ in range(self.nfrags)]
@@ -293,8 +348,6 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         if mo_coeff is None:
             mo_coeff = self.mo_coeff
         mo_coeff = np.asarray(mo_coeff)
-        nkpts, _, nmo = mo_coeff.shape
-        core, active = slice(self.ncore), slice(self.ncore, self.ncore + self.ncas)
         casdm1s, casdm2 = self.make_ref_casdm12(ci)
         if veff_kpts is None:
             veff_kpts = self.get_veff(
@@ -304,13 +357,8 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
 
         mo_h = mo_coeff.conj().transpose(0, 2, 1)
         h1s = mo_h @ (self.get_hcore() + veff_kpts) @ mo_coeff
-        fock = np.zeros((nkpts, nmo, nmo), dtype=complex)
-        fock[:, :, core] = h1s[:, :, :, core].sum(axis=0)
-        # casdm1s is <p^+ q>; F = h D uses the density <q^+ p>.
-        fock[:, :, active] = np.einsum("skpq,srq->kpr", h1s[:, :, :, active], casdm1s)
-        fock[:, :, active] += np.tensordot(
-            paaa, fragment_cumulant(casdm1s, casdm2),
-            axes=((2, 3, 4), (1, 2, 3))) / nkpts
+        fock = generalized_fock(
+            h1s, paaa, casdm1s, fragment_cumulant(casdm1s, casdm2), self.ncore)
 
         fock_h = fock.conj().transpose(0, 2, 1)
         if hermi == -1:
