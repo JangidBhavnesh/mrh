@@ -418,6 +418,38 @@ def build_summed_paaa(mc, mo_kpts, ncore, ncas, kconserv=None):
     return paaa.reshape(nkpts, nmo, ncas, ncas, ncas) / nkpts
 
 
+class _BlockStore:
+    """Read-only arrays by key, in RAM up to max_bytes and then on disk.
+
+    Blocks already in RAM stay there. The temporary HDF5 file is created only
+    if needed and is removed with this object.
+    """
+
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self.ram_bytes = self.disk_bytes = 0
+        self._arrays = {}
+        self._file = None
+
+    def __setitem__(self, key, array):
+        if key in self._arrays:
+            raise KeyError(f'block {key} is already stored')
+        if self.ram_bytes + array.nbytes <= self.max_bytes:
+            # Copy, so that a view does not keep its larger parent alive.
+            self._arrays[key] = np.array(array)
+            self.ram_bytes += array.nbytes
+            return
+        if self._file is None:
+            self._file = lib.H5TmpFile()
+        name = '_'.join(str(part) for part in key)
+        self._arrays[key] = self._file.create_dataset(name, data=array)
+        self.disk_bytes += array.nbytes
+
+    def __getitem__(self, key):
+        array = self._arrays[key]
+        return array if isinstance(array, np.ndarray) else array[()]
+
+
 class SummedERIs:
     """Momentum-summed ERIs and their derivatives for orbital rotations.
 
@@ -431,14 +463,18 @@ class SummedERIs:
     applied to the DF factors, so papa and paap blocks are never formed.
 
     Attributes:
-        ppaa : (nk, nk, nmo, nmo, nact, nact), labels k1 and k2, summed over k3
+        blocks : _BlockStore with one entry per momentum pair of
+            ('ppaa', k1, k2) : (nmo, nmo, nact, nact), summed over k3
+            ('pa', ki, kj) : L[Q,p,q] with q active
+            ('ap', ki, kj) : L[Q,p,q] with p active
         paaa : (nk, nmo, nact, nact, nact), as from build_summed_paaa
-        pa, ap : {(ki, kj): L[Q,p,q]} with the second or first orbital active
+        ppaa_diag : (nk, nmo, nact, nact), 'ppaa' for equal p at k1 = k2
         j_pc, k_pc : (nk, nmo, ncore) core terms, as from build_eris
         ppaa_same : (nk, nmo, nact, nact), (p k, p k | c k, d k) not summed
 
-    Memory is O(nk^2 (nmo^2 n^2 + naux nmo n)), held in RAM. The periodic 1/nk
-    factor is included.
+    The blocks take 16 nk^2 (nmo^2 n^2 + 2 naux nmo n) bytes. Those that do not
+    fit in mc.max_memory are kept on disk and read in every paaa_derivative.
+    The periodic 1/nk factor is included.
     """
 
     def __init__(self, mc, mo_kpts, ncore, ncas, kconserv=None):
@@ -455,13 +491,16 @@ class SummedERIs:
         self.nkpts, self.nmo, self.ncas = nkpts, nmo, ncas
         self.active = active = slice(ncore, ncore + ncas)
         self.kconserv = kconserv
-        self.pa, self.ap = {}, {}
+        self.pairs = list(np.ndindex(nkpts, nkpts))
         self.j_pc = np.zeros((nkpts, nmo, ncore), dtype=complex)
         self.k_pc = np.zeros_like(self.j_pc)
         self.ppaa_same = np.empty((nkpts, nmo, ncas, ncas), dtype=complex)
-        self.ppaa = np.empty((nkpts, nkpts, nmo, nmo, ncas, ncas), dtype=complex)
+        self.ppaa_diag = np.empty_like(self.ppaa_same)
+        self.paaa = np.zeros((nkpts, nmo, ncas, ncas, ncas), dtype=complex)
 
-        workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+        available = max(0.0, 1e6 * (mc.max_memory - lib.current_memory()[0]))
+        workspace_bytes = max(1e6, 0.3 * available)
+        self.blocks = _BlockStore(0.6 * available)
         factors, self.signs = _fragment_factors(
             mc, mo_kpts[:, :, active], kconserv, workspace_bytes)
         right = {transfer: _signed_opposite(factors, self.signs, kconserv, transfer)
@@ -469,18 +508,23 @@ class SummedERIs:
         for pair, factor, sign in _joined_pair_factors(
                 mydf, mo_kpts, kpts, workspace_bytes):
             # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
-            self.ppaa[pair] = np.tensordot(
+            ppaa = np.tensordot(
                 factor, right[self._transfer(pair)], axes=(0, 0)) / nkpts
-            self.pa[pair] = factor[:, :, active].copy()
-            self.ap[pair] = factor[:, active].copy()
+            self.paaa[pair[0]] += ppaa[:, active]
+            self.blocks[('ppaa',) + pair] = ppaa
+            self.blocks[('pa',) + pair] = factor[:, :, active]
+            self.blocks[('ap',) + pair] = factor[:, active]
             if pair[0] == pair[1]:
                 k = pair[0]
                 self.j_pc[k], self.k_pc[k] = _core_terms_block(
                     factor, sign, ncore, nkpts)
+                self.ppaa_diag[k] = np.einsum('ppcd->pcd', ppaa)
                 self.ppaa_same[k] = np.einsum(
                     'Lpp,L,Lcd->pcd', factor, sign, factor[:, active, active],
                     optimize=True) / nkpts
-        self.paaa = self.ppaa[:, :, :, active].sum(axis=1)
+        lib.logger.new_logger(mc).info(
+            'k-LASSCF Hessian integrals: %.0f MB in memory, %.0f MB on disk',
+            self.blocks.ram_bytes / 1e6, self.blocks.disk_bytes / 1e6)
 
     def _transfer(self, pair):
         return tuple(int(k) for k in self.kconserv[pair])
@@ -495,15 +539,16 @@ class SummedERIs:
         # Bra index p, then ket index b.
         result = np.stack([np.tensordot(k.conj(), p, axes=(0, 0))
                            for k, p in zip(kappa, self.paaa)])
-        for k1, k2 in np.ndindex(nkpts, nkpts):
-            result[k1] += np.einsum('pxcd,xb->pbcd', self.ppaa[k1, k2],
+        for k1, k2 in self.pairs:
+            result[k1] += np.einsum('pxcd,xb->pbcd', self.blocks['ppaa', k1, k2],
                                     rotated[k2], optimize=True)
 
         # Indices c (bra) and d (ket): rotate the summed right-hand factors.
         factors = {}
-        for pair, pa in self.pa.items():
+        for pair in self.pairs:
             k3, k4 = pair
-            change = rotated[k3].conj().T @ pa + self.ap[pair] @ rotated[k4]
+            change = rotated[k3].conj().T @ self.blocks['pa', k3, k4]
+            change += self.blocks['ap', k3, k4] @ rotated[k4]
             transfer = self._transfer(pair)
             if transfer in factors:
                 factors[transfer] += change
@@ -511,8 +556,8 @@ class SummedERIs:
                 factors[transfer] = change
         right = {transfer: _signed_opposite(factors, self.signs, self.kconserv, transfer)
                  for transfer in factors}
-        for pair, pa in self.pa.items():
-            change = pa.reshape(-1, nmo * ncas).T @ right[
+        for pair in self.pairs:
+            change = self.blocks[('pa',) + pair].reshape(-1, nmo * ncas).T @ right[
                 self._transfer(pair)].reshape(-1, ncas**2)
             result[pair[0]] += change.reshape(nmo, ncas, ncas, ncas) / nkpts
         return result
@@ -526,18 +571,19 @@ class SummedERIs:
         shape = (self.nkpts, self.nmo, self.ncas, self.ncas)
         out = {name: np.zeros(shape, dtype=complex)
                for name in ('papa', 'papa_same', 'paap', 'paap_same')}
-        for pair, left in self.pa.items():
+        for pair in self.pairs:
             k, k2 = pair
             transfer = self._transfer(pair)
-            left = left * self.signs[transfer][:, None, None] / self.nkpts
-            papa = np.einsum('Lpu,Lpv->puv', left, self.pa[k, transfer[k]],
+            left = self.blocks['pa', k, k2] * self.signs[transfer][:, None, None] / self.nkpts
+            papa = np.einsum('Lpu,Lpv->puv', left, self.blocks['pa', k, transfer[k]],
                              optimize=True)
-            paap = np.einsum('Lpu,Lvp->puv', left, self.ap[k2, k], optimize=True)
+            paap = np.einsum('Lpu,Lvp->puv', left, self.blocks['ap', k2, k],
+                             optimize=True)
             out['papa'][k] += papa
             out['paap'][k] += paap
             if k == k2:
                 out['papa_same'][k], out['paap_same'][k] = papa, paap
-        out['ppaa'] = np.einsum('kkppcd->kpcd', self.ppaa)
+        out['ppaa'] = self.ppaa_diag
         out['ppaa_same'] = self.ppaa_same
         return out
 
@@ -554,16 +600,17 @@ class SummedERIs:
         """
         nkpts, npair = self.nkpts, self.ncas**2
         groups = {}
-        for pair in self.pa:
+        for pair in self.pairs:
             groups.setdefault(self._transfer(pair), []).append(pair)
         names = ('papa', 'paap', 'coulomb', 'exchange')
         out = {name: np.zeros((nkpts, nkpts, npair, npair), dtype=complex)
                for name in names}
         for transfer, pairs in groups.items():
-            left = np.stack([self.pa[pair][:, self.active] for pair in sorted(pairs)], axis=1)
+            left = np.stack([self.blocks[('pa',) + pair][:, self.active]
+                             for pair in sorted(pairs)], axis=1)
             left = left.reshape(-1, nkpts * npair)
             sign = self.signs[transfer][:, None, None]
-            right = np.stack([sign * self.pa[k3, k4][:, self.active]
+            right = np.stack([sign * self.blocks['pa', k3, k4][:, self.active]
                               for k3, k4 in enumerate(transfer)], axis=1)
             eri = left.T @ right.reshape(-1, nkpts * npair) / nkpts
             eri = eri.reshape(nkpts, npair, nkpts, npair).transpose(0, 2, 1, 3)
@@ -576,7 +623,9 @@ class SummedERIs:
                     out['coulomb'][k1] = eri[k1]
         shape = (nkpts, nkpts) + (self.ncas,) * 4
         out = {name: value.reshape(shape) for name, value in out.items()}
-        out['ppaa'] = self.ppaa[:, :, self.active, self.active]
+        out['ppaa'] = np.stack([
+            self.blocks[('ppaa',) + pair][self.active, self.active]
+            for pair in self.pairs]).reshape(shape)
         return out
 
 
