@@ -24,7 +24,7 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-4: kLASSCF selects the class from trans_sym.
 # Test-5: The one-cell integrals equal every diagonal cell block of get_h2cas.
 # Test-6: The fixed-CI energy equals the full-tensor energy, for complex
-#         orbitals and CI, with and without core orbitals and exxdiv.
+#         orbitals and CI, with and without core orbitals. exxdiv is rejected.
 # Test-7: CI vectors may differ between cells only by a phase.
 
 kmf = None
@@ -66,6 +66,18 @@ def random_mos(mf, seed=1):
         x = x[0] + 1j * x[1]
         mos.append(c @ linalg.expm(0.3 * (x - x.conj().T)))
     return np.asarray(mos)
+
+
+def random_ci(ncas, rng):
+    """Same random complex CI vector for all cells: (1a,1b) singlet or (1a,0b)."""
+    if ncas == 2:
+        x = rng.standard_normal((2, 2, 2))
+        c = x[0] + 1j * x[1]
+        c = c + c.T
+    else:
+        c = np.ones((1, 1), dtype=complex)
+    c /= np.linalg.norm(c)
+    return [[c.copy()] for _ in range(np.prod(kmesh))]
 
 
 class KnownValues(unittest.TestCase):
@@ -162,24 +174,23 @@ class KnownValues(unittest.TestCase):
         mo = random_mos(kmf)
         # The first case is (1a,1b) in 2 orbitals; the second has one core
         # orbital and an open-shell (1a,0b) active electron.
-        for exxdiv in (None, "ewald"):
-            for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
-                with self.subTest(exxdiv=exxdiv, ncore=ncore), \
-                        lib.temporary_env(kmf, exxdiv=exxdiv):
-                    args = (kmf, ncas, nelecas)
-                    kwargs = dict(kmesh=kmesh, ncore=ncore)
-                    old = kLASSCF(*args, **kwargs)
-                    new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs)
-                    if ncas == 2:
-                        x = rng.standard_normal((2, 2, 2))
-                        c = x[0] + 1j * x[1]
-                        c = c + c.T  # singlet
-                    else:
-                        c = np.ones((1, 1), dtype=complex)
-                    c /= np.linalg.norm(c)
-                    ci = [[c.copy()] for _ in range(3)]
-                    ref = _fixed_ci_energies(old, mo, ci, old.get_h2cas(mo))[0]
-                    self.assertAlmostEqual(new.fixed_ci_energy(mo, ci), ref.real, 9)
+        for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+            with self.subTest(ncore=ncore):
+                args = (kmf, ncas, nelecas)
+                kwargs = dict(kmesh=kmesh, ncore=ncore)
+                old = kLASSCF(*args, **kwargs)
+                new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs)
+                ci = random_ci(ncas, rng)
+                ref = _fixed_ci_energies(old, mo, ci, old.get_h2cas(mo))[0]
+                self.assertAlmostEqual(new.fixed_ci_energy(mo, ci), ref.real, 9)
+
+    def test_exxdiv_is_rejected(self):
+        las = make_las()
+        with lib.temporary_env(kmf, exxdiv="ewald"):
+            with self.assertRaisesRegex(NotImplementedError, "exxdiv"):
+                make_las()
+            with self.assertRaisesRegex(NotImplementedError, "exxdiv"):
+                las.fixed_ci_energy(random_mos(kmf), random_ci(2, np.random.default_rng(1)))
 
     def test_reference_ci(self):
         las = make_las(ref_cell=1)

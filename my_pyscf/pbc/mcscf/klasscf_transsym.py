@@ -7,8 +7,6 @@ debug/pbc/klasscf_transsym_plan.md for the implementation steps.
 
 import numpy as np
 
-from pyscf import lib
-
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
 from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
@@ -54,8 +52,20 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         self.set_ref_cell(ref_cell)
         self.check_trans_symm()
 
+    def _check_exxdiv(self):
+        if self._scf.exxdiv is not None:
+            raise NotImplementedError(
+                "translation-symmetric k-LASSCF does not support exxdiv="
+                f"{self._scf.exxdiv!r}; set kmf.exxdiv = None before the SCF")
+
+    def get_veff(self, *args, **kwargs):
+        # Every energy and derivative passes here, so later changes are caught.
+        self._check_exxdiv()
+        return super().get_veff(*args, **kwargs)
+
     def check_trans_symm(self, mo_coeff=None):
         """Raise unless there is one root and all cells are equivalent."""
+        self._check_exxdiv()
         if mo_coeff is None:
             mo_coeff = self._scf.mo_coeff
         roots = [len(box.fcisolvers) for box in self.fciboxes]
@@ -128,9 +138,7 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         mo_cas = mo_coeff[:, :, self.ncore:self.ncore + self.ncas]
         dm = np.einsum("kup,sqp,kvq->skuv", mo_cas, casdm1s, mo_cas.conj(),
                        optimize=True)
-        # The active-space integrals never contain the exxdiv correction.
-        with lib.temporary_env(self._scf, exxdiv=None):
-            veff = self.get_veff(self.cell, dm_kpts=dm)
+        veff = self.get_veff(self.cell, dm_kpts=dm)
         energy += 0.5 * np.einsum("skuv,skvu->", veff, dm)
         energy /= self.nkpts
         energy += 0.5 * np.vdot(h2frag.conj(), fragment_cumulant(casdm1s, casdm2))
