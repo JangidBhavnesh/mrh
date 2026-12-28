@@ -8,8 +8,8 @@ from a k-LASSCF(trans_sym=True) calculation, so no step needs the full tensor.
 
 This example runs both on an H2 chain and compares every momentum block.
 
-Not available in KLASSITransSymm: the active 2-RDM, kLASSI-PDFT, and neutral
-charge-transfer states. Use KLASSI and KLASSINeutralCT for these.
+The active 2-RDM is not available in KLASSITransSymm; use KLASSI for it. See example
+56 for kLASSI-PDFT and example 57 for neutral charge-transfer states.
 """
 
 # Author: Bhavnesh Jangid
