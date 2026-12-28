@@ -670,6 +670,28 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         """List over cells in which every cell has its own copy of c."""
         return [[np.array(c)] for _ in range(self.nfrags)]
 
+    def kernel(self, *args, **kwargs):
+        """Run k-LASSCF, computing the core Hamiltonian only once.
+
+        It does not depend on the orbitals, but building it for every trial
+        energy costs more time and memory than the rest of the energy.
+        """
+        original, missing = self.get_hcore, object()
+        saved = self.__dict__.get("get_hcore", missing)
+        hcore = np.asarray(original())
+
+        def get_hcore(*args, **kwargs):
+            return original(*args, **kwargs) if args or kwargs else hcore
+
+        self.get_hcore = get_hcore
+        try:
+            return super().kernel(*args, **kwargs)
+        finally:
+            if saved is missing:
+                del self.get_hcore
+            else:
+                self.get_hcore = saved
+
     # Hooks called by klasscf.kernel; "h2eff" there is h2frag here.
 
     def _get_optimizer_eris(self, mo_coeff):
