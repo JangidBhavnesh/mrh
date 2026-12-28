@@ -74,8 +74,8 @@ class _ProductTransition:
         self.cache[key] = tensor
         return tensor
 
-    def contract(self, integrals, operators):
-        """Contract operator blocks, or return a transition block if integrals is None."""
+    def fermion_sign(self, operators):
+        """Return the sign from fragment ordering, or 0 if the element vanishes."""
         # Each operator carries (fragment, spin, creation, output axis).
         nelec = self.nelec_ket.copy()
         sign = 1
@@ -83,11 +83,16 @@ class _ProductTransition:
         for frag, spin, create, _ in reversed(operators):
             if (create and nelec[frag, spin] == self.norb[frag]
                     or not create and nelec[frag, spin] == 0):
-                return 0j
+                return 0
             if nelec[:frag].sum() % 2:
                 sign = -sign
             nelec[frag, spin] += 1 if create else -1
-        if not np.array_equal(nelec, self.nelec_bra):
+        return sign if np.array_equal(nelec, self.nelec_bra) else 0
+
+    def contract(self, integrals, operators):
+        """Contract operator blocks, or return a transition block if integrals is None."""
+        sign = self.fermion_sign(operators)
+        if not sign:
             return 0j
         if integrals is None:
             args = []
@@ -111,13 +116,14 @@ def ham_2q(las, mo_coeff=None):
 
 
 def make_charged_states(las, charge, mo_coeff=None, charged_spin=None,
-                        charged_spin_mult=None, *, trans_symm=False):
+                        charged_spin_mult=None, *, trans_symm=False, factory=None):
     """Independently solve one charged LAS reference for each Wannier cell.
 
     las supplies the neutral partition, common orbitals, and CI convergence
     settings. Every solved reference optimizes all its fragment CI vectors.
     With trans_symm=True only the cell-zero reference is solved and returned.
     Its translated products are available through get_translated_states().
+    factory replaces kLASCI as the function that creates the charged object.
     Currently supports one root and identical neutral fragment quantum numbers.
     """
     if not isinstance(charge, (int, np.integer)) or charge not in (-1, 1):
@@ -136,13 +142,15 @@ def make_charged_states(las, charge, mo_coeff=None, charged_spin=None,
             or mo_coeff.shape[1] != las.cell.nao_nr()
             or mo_coeff.shape[2] < las.ncore + las.ncas):
         raise ValueError("mo_coeff must contain common k-point core and active orbitals")
+    if factory is None:
+        factory = kLASCI
     states = []
     for ref_cell in range(1 if trans_symm else las.nfrags):
         options = {'trans_symm': True} if trans_symm else {}
-        state = kLASCI(las._scf, las.ncas, las.nelecas, ncore=las.ncore,
-                       spin_mult=smults[0], kmesh=las.kmesh, charge=charge,
-                       ref_cell=ref_cell, charged_spin=charged_spin,
-                       charged_spin_mult=charged_spin_mult, **options)
+        state = factory(las._scf, las.ncas, las.nelecas, ncore=las.ncore,
+                        spin_mult=smults[0], kmesh=las.kmesh, charge=charge,
+                        ref_cell=ref_cell, charged_spin=charged_spin,
+                        charged_spin_mult=charged_spin_mult, **options)
         for attr in ('verbose', 'stdout', 'max_memory', 'conv_tol_grad',
                      'conv_tol_self', 'max_cycle_macro'):
             setattr(state, attr, getattr(las, attr))
@@ -406,6 +414,18 @@ class KLASSI(lib.StreamObject):
         self.k_results = None
         self.converged = False
 
+    def _solve_charged_states(self):
+        return make_charged_states(
+            self._las, self.charge, mo_coeff=self.mo_coeff,
+            charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
+            trans_symm=self.trans_symm)
+
+    def _build_hamiltonian(self):
+        ecore, h1, h2 = ham_2q(self._las, self.mo_coeff)
+        return build_hamiltonian(
+            h1, h2, self.ci, self.ncas_sub, self.nelec_frs, ecore, verbose=self.verbose,
+            _translation_mesh=self._las.kmesh if self.trans_symm else None)
+
     def kernel(self, mo_coeff=None):
         """Return (energies per cell, SI coefficients) for one charge sector."""
         self.converged = False
@@ -417,10 +437,7 @@ class KLASSI(lib.StreamObject):
         self.k_results = None
         if mo_coeff is not None:
             self.mo_coeff = np.array(mo_coeff, copy=True)
-        self.charged_states = make_charged_states(
-            self._las, self.charge, mo_coeff=self.mo_coeff,
-            charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
-            trans_symm=self.trans_symm)
+        self.charged_states = self._solve_charged_states()
         if self.trans_symm:
             states = self.charged_states[0].get_translated_states(copy=False)
             self.ci = [list(row) for row in zip(*(state.ci for state in states))]
@@ -430,10 +447,7 @@ class KLASSI(lib.StreamObject):
                        for f in range(len(self.ncas_sub))]
             self.nelec_frs = np.stack(
                 [state.get_nelec_frs()[:, 0] for state in self.charged_states], axis=1)
-        ecore, h1, h2 = ham_2q(self._las, self.mo_coeff)
-        self.ham, self.ovlp = build_hamiltonian(
-            h1, h2, self.ci, self.ncas_sub, self.nelec_frs, ecore, verbose=self.verbose,
-            _translation_mesh=self._las.kmesh if self.trans_symm else None)
+        self.ham, self.ovlp = self._build_hamiltonian()
         reference_energies = np.asarray([s.e_tot for s in self.charged_states]) * self.nkpts
         if not np.allclose(np.diag(self.ham), reference_energies, atol=1e-8, rtol=1e-10):
             raise RuntimeError("LASSI diagonal does not reproduce the charged LAS energies")
