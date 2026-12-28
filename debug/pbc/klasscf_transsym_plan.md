@@ -8,13 +8,13 @@
    - Add `PBCLASSCFTransSymm(PBCLASSCFNoSymm)`; `kLASSCF(trans_sym=True)` returns it.
    - Reject several roots, charged cells and unequal cells with clear errors.
    - Methods not written yet raise `NotImplementedError`, never fall back to the full-tensor code.
-2. [ ] **Fragment integrals and energy**
+2. [x] **Fragment integrals and energy**
    - Build the n⁴ reference-cell H2 directly from the density-fitting factors.
    - Take the other cells' mean field from the k-space `veff`; add `fixed_ci_energy`.
    - Gate: `energy` check passes.
 3. [ ] **Reference-cell variables and gradient**
    - Parameterization with one CI vector; its CI gradient carries the factor nk.
-   - Use the local cumulant (n⁴) in the orbital gradient, including the k-dependent orbital gauge.
+   - Use the local cumulant (n⁴) in the orbital gradient. Orbital phases cancel for one-cell quantities (found in step 2), so no gauge transform is needed.
    - Gate: `gradient` check passes for all three sectors.
 4. [ ] **Hessian-vector product**, one sector at a time
    - ext-ext, then ext-CI, CI-CI, and last the active-active terms with folded (nk·n²)² matrices.
@@ -30,6 +30,6 @@
    - Try 3x3x3 with 10 active orbitals per cell and record peak memory.
    - k-LASSI and PDFT: add an explicit unpack for small systems; port them separately later.
 
-**Main risks:** CI factors of nk, orbital gauge phases, and missed symmetry breaking (check final states with the old class on small meshes).
+**Main risks:** CI factors of nk and missed symmetry breaking (check final states with the old class on small meshes).
 
 **Order:** steps 2-5 keep the existing nk³ `ppaa` files, so large systems only benefit after step 6. This order keeps each step easy to check.
