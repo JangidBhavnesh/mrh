@@ -3741,6 +3741,8 @@ def kernel(
         ugg = klas.get_ugg(mo_coeff=mo_coeff, ci=ci)
         metric = _optimizer_metric(klas, ugg)
         lap("get_ugg + metric")
+        # Free the integrals of the previous keyframe before building new ones.
+        final_hop = None
         final_hop = klas.get_hop(
             mo_coeff=mo_coeff, ci=ci, ugg=ugg,
             casdm1frs=casdm1frs, h2eff=h2eff,
