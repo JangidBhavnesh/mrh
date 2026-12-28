@@ -6,10 +6,13 @@ from types import SimpleNamespace
 import numpy as np
 from scipy import linalg
 
+from pyscf import lib
 from pyscf.pbc import gto, scf
 from pyscf.pbc.lib import kpts_helper
 
-from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm, kLASSCF
+from mrh.my_pyscf.pbc.mcscf.klasscf import (
+    PBCLASSCFNoSymm, _fixed_ci_energies, kLASSCF,
+)
 from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 
@@ -20,6 +23,9 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-3: Unfinished methods raise instead of using full-tensor parent code.
 # Test-4: kLASSCF selects the class from trans_sym.
 # Test-5: The one-cell integrals equal every diagonal cell block of get_h2cas.
+# Test-6: The fixed-CI energy equals the full-tensor energy, for complex
+#         orbitals and CI, with and without core orbitals and exxdiv.
+# Test-7: CI vectors may differ between cells only by a phase.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -97,7 +103,7 @@ class KnownValues(unittest.TestCase):
 
     def test_unfinished_methods_raise(self):
         las = make_las()
-        for name in ("kernel", "fixed_ci_energy", "get_h2cas", "h1e_for_las",
+        for name in ("kernel", "get_h2cas", "h1e_for_las",
                      "make_casdm2", "get_ugg", "get_grad", "get_hop"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
@@ -150,6 +156,39 @@ class KnownValues(unittest.TestCase):
                             factors[c, kconserv[a, b, c]], sign)
                   for a, b, c in np.ndindex(3, 3, 3)) / 27
         np.testing.assert_allclose(build_fragment_eris(mc, mo), ref, atol=1e-12)
+
+    def test_fixed_ci_energy(self):
+        rng = np.random.default_rng(3)
+        mo = random_mos(kmf)
+        # The first case is (1a,1b) in 2 orbitals; the second has one core
+        # orbital and an open-shell (1a,0b) active electron.
+        for exxdiv in (None, "ewald"):
+            for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+                with self.subTest(exxdiv=exxdiv, ncore=ncore), \
+                        lib.temporary_env(kmf, exxdiv=exxdiv):
+                    args = (kmf, ncas, nelecas)
+                    kwargs = dict(kmesh=kmesh, ncore=ncore)
+                    old = kLASSCF(*args, **kwargs)
+                    new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs)
+                    if ncas == 2:
+                        x = rng.standard_normal((2, 2, 2))
+                        c = x[0] + 1j * x[1]
+                        c = c + c.T  # singlet
+                    else:
+                        c = np.ones((1, 1), dtype=complex)
+                    c /= np.linalg.norm(c)
+                    ci = [[c.copy()] for _ in range(3)]
+                    ref = _fixed_ci_energies(old, mo, ci, old.get_h2cas(mo))[0]
+                    self.assertAlmostEqual(new.fixed_ci_energy(mo, ci), ref.real, 9)
+
+    def test_reference_ci(self):
+        las = make_las(ref_cell=1)
+        c = np.array([[0.8, 0.0], [0.0, 0.6]], dtype=complex)
+        ci = [[c * np.exp(1j * angle)] for angle in (0.3, 0.0, 1.0)]
+        np.testing.assert_array_equal(las.get_ref_ci(ci), c)
+        ci[2] = [np.array([[0.8, 0.0], [0.0, -0.6]], dtype=complex)]
+        with self.assertRaisesRegex(ValueError, "cell 2 differs"):
+            las.get_ref_ci(ci)
 
 
 if __name__ == "__main__":
