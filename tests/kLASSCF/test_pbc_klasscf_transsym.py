@@ -28,6 +28,7 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-7: CI vectors may differ between cells only by a phase.
 # Test-8: The packed variables span the same rotations as the full class, and
 #         give the same dot products when all cells have equal CI.
+# Test-9: The CI gradient equals the full-tensor gradient in every cell.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -231,6 +232,15 @@ class KnownValues(unittest.TestCase):
                 y = new.pack(k1, c1)
                 np.testing.assert_allclose(new.pack(*new.unpack(y)), y, atol=1e-12)
                 np.testing.assert_allclose(new.unpack(y)[1][2][0], c1[2][0], atol=1e-12)
+
+    def test_ci_gradient(self):
+        rng = np.random.default_rng(5)
+        mo, ci = random_mos(kmf), random_ci(2, rng)
+        ref = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh).get_grad_ci(mo_coeff=mo, ci=ci)
+        grad = make_las(ref_cell=1).get_grad_ci(mo_coeff=mo, ci=ci)
+        self.assertGreater(np.linalg.norm(ref[0][0]), 1e-2)
+        for (g,), (r,) in zip(grad, ref):
+            np.testing.assert_allclose(g, r, atol=1e-10)
 
 
 if __name__ == "__main__":

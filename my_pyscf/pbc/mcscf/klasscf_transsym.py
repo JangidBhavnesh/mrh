@@ -222,6 +222,59 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         casdm2 = self.states_make_casdm2_sub(ci=ref)[0][0]
         return casdm1s, casdm2
 
+    def make_dm1s_kpts(self, mo_coeff, casdm1s, include_core=True):
+        """Spin-separated AO density at each k-point, (2, nkpts, nao, nao)."""
+        mo_core = mo_coeff[:, :, :self.ncore]
+        mo_cas = mo_coeff[:, :, self.ncore:self.ncore + self.ncas]
+        # casdm1s is <p^+ q>; the AO density needs its transpose.
+        dm = np.einsum("kup,sqp,kvq->skuv", mo_cas, casdm1s, mo_cas.conj(),
+                       optimize=True)
+        if include_core:
+            dm += mo_core @ mo_core.conj().transpose(0, 2, 1)
+        return dm
+
+    def get_h1frag(self, mo_coeff, casdm1s, veff_kpts, h2frag):
+        """Spin-separated one-electron Hamiltonian seen by one cell.
+
+        This is the k-averaged active block of hcore + veff without the mean
+        field of the cell's own active electrons, shape (2, ncas, ncas).
+        """
+        mo_cas = mo_coeff[:, :, self.ncore:self.ncore + self.ncas]
+        h1 = np.einsum("kup,skuv,kvq->spq", mo_cas.conj(),
+                       self.get_hcore() + veff_kpts, mo_cas,
+                       optimize=True) / self.nkpts
+        coulomb = np.tensordot(casdm1s.sum(axis=0), h2frag, axes=((0, 1), (2, 3)))
+        exchange = np.tensordot(casdm1s, h2frag, axes=((1, 2), (2, 1)))
+        return h1 - coulomb + exchange
+
+    def get_grad_ci(self, mo_coeff=None, ci=None, veff_kpts=None, h2frag=None):
+        """CI gradient 2(H - E)c in determinants, as a list over cells.
+
+        All entries share one read-only array. veff_kpts is the potential of
+        the total density, shape (2, nkpts, nao, nao).
+        """
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        mo_coeff = np.asarray(mo_coeff)
+        c = self.get_ref_ci(ci)
+        casdm1s = self.states_make_casdm1s_sub(ci=[[c]])[0][0]
+        if veff_kpts is None:
+            veff_kpts = self.get_veff(
+                self.cell, dm_kpts=self.make_dm1s_kpts(mo_coeff, casdm1s))
+        if h2frag is None:
+            h2frag = self.get_h2frag(mo_coeff)
+        h1frag = self.get_h1frag(mo_coeff, casdm1s, veff_kpts, h2frag)
+
+        box = self.fciboxes[self.ref_cell]
+        norb, nelec = self.ncas, self.nelecas_sub[self.ref_cell]
+        absorbed = box.states_absorb_h1e(h1frag[None], h2frag, norb, nelec, 0.5)
+        hc = box.states_contract_2e(
+            absorbed, [c], norb, nelec,
+            link_index=box.states_gen_linkstr(norb, nelec, False))[0]
+        gradient = 2.0 * (hc - np.vdot(c, hc) * c)
+        gradient.setflags(write=False)
+        return [[gradient] for _ in range(self.nfrags)]
+
     def fixed_ci_energy(self, mo_coeff=None, ci=None, h2frag=None):
         """Energy per cell at fixed orbitals and CI.
 
@@ -240,10 +293,7 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         h1e_kpts, energy = self.h1e_kpts_for_cas(mo_coeff=mo_coeff)
         energy += np.einsum("kpq,pq->", h1e_kpts, casdm1s.sum(axis=0))
 
-        # casdm1s is <p^+ q>; the AO density needs its transpose.
-        mo_cas = mo_coeff[:, :, self.ncore:self.ncore + self.ncas]
-        dm = np.einsum("kup,sqp,kvq->skuv", mo_cas, casdm1s, mo_cas.conj(),
-                       optimize=True)
+        dm = self.make_dm1s_kpts(mo_coeff, casdm1s, include_core=False)
         veff = self.get_veff(self.cell, dm_kpts=dm)
         energy += 0.5 * np.einsum("skuv,skvu->", veff, dm)
         energy /= self.nkpts
@@ -270,7 +320,7 @@ for _name in (
         "states_make_casdm2", "state_make_casdm2", "make_casdm2",
         "make_casdm2s", "make_casdm3", "make_casdm3s",
         # Derivatives and optimization
-        "get_grad", "get_grad_orb", "get_grad_ci", "get_hop",
+        "get_grad", "get_grad_orb", "get_hop",
         "kernel", "lassi"):
     setattr(PBCLASSCFTransSymm, _name, _not_implemented(_name))
 del _name
