@@ -28,9 +28,9 @@ What is supported
 What is not supported
     * make_rdm2, make_rdm2s, make_rdm12, make_rdm12s: the active 2-RDM is itself
       an (nk*ncas)**4 array. These raise NotImplementedError; use KLASSI.
-    * Neutral charge-transfer states (KLASSINeutralCT). Moving an electron
-      changes two cells in the bra and two in the ket, so up to four cells
-      differ and the two integral types above are not enough.
+    * Neutral charge-transfer states. They have their own class,
+      KLASSINeutralCTTransSymm in klassi_neutral_transsym.py, because up to four
+      cells differ and the two integral types above are not enough.
     * Several local roots or several charged spin channels per cell.
     * Shifted or incomplete k-meshes, and active orbitals that translate with
       more than a scalar phase. These are rejected.
@@ -43,7 +43,7 @@ import numpy as np
 from pyscf import lib
 from pyscf.pbc.lib import kpts_helper
 
-from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm
+from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm, PBCLASCINoSymm
 from mrh.my_pyscf.pbc.mcscf.klassi import (
     KLASSI, _ProductTransition, _build_translated_matrices, make_charged_states,
 )
@@ -74,6 +74,7 @@ class CellPairERIs:
         h2frag : (n, n, n, n) one-cell integrals, equal for all cells
         relative : (nk, nk) integers, cell of R_f - R_g for cells g and f
         mo_cas : active orbitals used for the integrals
+        phase : (nk, nk) phase between Bloch and Wannier orbitals
     """
 
     def __init__(self, las, mo_coeff=None):
@@ -90,8 +91,8 @@ class CellPairERIs:
         # Bloch and Wannier orbitals differ only by a phase per k-point and cell.
         phase = get_wannier_orbs(las._scf, las.kmesh, self.mo_cas)[-1]
         phase = phase.reshape(nkpts, ncas, nkpts, ncas)
-        self._phase = np.einsum('kafa->kf', phase) / ncas
-        expected = np.einsum('kf,ab->kafb', self._phase, np.eye(ncas))
+        self.phase = np.einsum('kafa->kf', phase) / ncas
+        expected = np.einsum('kf,ab->kafb', self.phase, np.eye(ncas))
         if np.max(abs(phase - expected)) > 1e-8:
             raise ValueError('Active orbitals must be orthonormal at every k-point')
 
@@ -99,7 +100,7 @@ class CellPairERIs:
         self._ppaa, self._paap = build_cell_pair_eris(las, self.mo_cas, kconserv)
         # (k1, k2) and k3 = 0 fix the last momentum. The phase of cell f depends
         # only on the momentum transfer, so k3 = 0 represents every k3.
-        self._phase_f = self._phase[0].conj() * self._phase[kconserv[:, :, 0]]
+        self._phase_f = self.phase[0].conj() * self.phase[kconserv[:, :, 0]]
 
         ts = TranslationSymm(las.cell, las.kmesh, kpts=las.kpts)
         self.relative = np.array([
@@ -111,7 +112,7 @@ class CellPairERIs:
 
     def _to_cells(self, eri, c, a):
         nkpts, ncas = self.nkpts, self.ncas
-        weights = np.multiply.outer(self._phase[:, c].conj(), self._phase[:, a])
+        weights = np.multiply.outer(self.phase[:, c].conj(), self.phase[:, a])
         weights = (weights[:, :, None] * self._phase_f).reshape(nkpts**2, nkpts)
         blocks = weights.T @ eri.reshape(nkpts**2, ncas**4)
         return blocks.reshape((nkpts,) + (ncas,) * 4)
@@ -193,12 +194,11 @@ class CellPairProductStateFCISolver(ImpureProductStateFCISolver):
     make_rdm2 = _not_implemented('make_rdm2', 'it is a full active-space 2-RDM')
 
 
-class PBCLASCIChargedCellPair(PBCLASCIChargedTransSymm):
-    """Charged k-LASCI from CellPairERIs instead of the full integrals.
+class PBCLASCICellPair(PBCLASCINoSymm):
+    """k-LASCI from CellPairERIs instead of the full integrals.
 
-    The CI vectors of all cells are optimized, as in the parent class: the
-    charge breaks translation symmetry, so the neutral cells relax differently.
-    get_h2cas returns a CellPairERIs object. eris can be set beforehand to share
+    The CI vectors of all cells are optimized independently, as in the parent
+    class. The orbitals must be translation symmetric. get_h2cas returns a CellPairERIs object. eris can be set beforehand to share
     one object between calculations with the same active orbitals.
     """
 
@@ -234,18 +234,26 @@ class PBCLASCIChargedCellPair(PBCLASCIChargedTransSymm):
 
     get_h1eff = get_h1las = h1e_for_las
 
-    def _check_translation_symmetry(self, mo_coeff, h1e, h2e):
-        # CellPairERIs are translation symmetric by construction.
-        super()._check_translation_symmetry(mo_coeff, h1e, None)
-
 
 for _name in ('get_h2eff', 'ao2mo', '_get_h2eff_df', 'get_h2eff_slice',
               'energy_elec', 'states_energy_elec', 'states_make_casdm2',
               'state_make_casdm2', 'make_casdm2', 'make_casdm2s',
               'make_casdm3', 'make_casdm3s', 'lassi'):
-    setattr(PBCLASCIChargedCellPair, _name,
+    setattr(PBCLASCICellPair, _name,
             _not_implemented(_name, 'it needs full active-space tensors'))
 del _name
+
+
+class PBCLASCIChargedCellPair(PBCLASCICellPair, PBCLASCIChargedTransSymm):
+    """Charged k-LASCI from CellPairERIs.
+
+    The charge breaks translation symmetry, so the neutral cells relax
+    differently and all CI vectors are optimized.
+    """
+
+    def _check_translation_symmetry(self, mo_coeff, h1e, h2e):
+        # CellPairERIs are translation symmetric by construction.
+        super()._check_translation_symmetry(mo_coeff, h1e, None)
 
 
 class CellPairTransition(_ProductTransition):
@@ -283,17 +291,34 @@ class CellPairTransition(_ProductTransition):
                    for sigma, tau in product(range(2), repeat=2))
 
 
-def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0):
-    """Return a function giving (H, S) between two charged product states.
+def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
+    """Return a function giving (H, S) between two product states.
 
     Arguments are as in klassi.build_hamiltonian, with CellPairERIs for h2.
-    States may differ in electron count on two cells at most, by one electron.
+    States may differ by moving one electron between two cells. If they differ by
+    moving two electrons, ct_blocks(bra, ket) must return (p, h, h2, p2, direct,
+    crossed): the bra has one more electron on each of the cells p and h2 and one
+    less on h and p2, with the integrals direct = (p h|h2 p2) and
+    crossed = (p p2|h2 h).
     """
     nkpts, ncas = eris.nkpts, eris.ncas
     ncas_sub = np.full(nkpts, ncas)
     nelec_frs = np.asarray(nelec_frs)
     ci = [[np.asarray(c, dtype=complex) for c in row] for row in ci]
     h1 = np.asarray(h1).reshape(nkpts, ncas, nkpts, ncas)
+
+    def move_two_electrons(transition, change, bra, ket):
+        p, h, h2, p2, direct, crossed = ct_blocks(bra, ket)
+        expected = np.zeros(nkpts, dtype=int)
+        for cell, step in ((p, 1), (h2, 1), (h, -1), (p2, -1)):
+            expected[cell] += step
+        if not np.array_equal(change, expected):
+            raise ValueError("charge-transfer cells do not match the electron counts")
+        # The factor 1/2 cancels against the exchange of both electrons. If two
+        # cells coincide, direct and crossed count the same terms twice.
+        weight = 1 / ((1 + (p == h2)) * (1 + (h == p2)))
+        return weight * (transition.two_electron(direct, p, h, h2, p2)
+                         + transition.two_electron(crossed, p, p2, h2, h))
 
     def matrix_element(bra, ket):
         transition = CellPairTransition(
@@ -313,6 +338,8 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0):
                     value += transition.two_electron(coulomb[f], g, g, f, f)
                     value += transition.two_electron(exchange[f], g, f, f, g)
             return value, overlap
+        if abs(change).sum() == 4 and ct_blocks is not None:
+            return value + move_two_electrons(transition, change, bra, ket), overlap
         if sorted(change[change != 0]) != [-1, 1]:
             raise ValueError("states must differ by moving one electron between two cells")
         # The bra has one more electron on cell c and one less on cell a.
