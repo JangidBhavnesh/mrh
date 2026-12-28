@@ -63,10 +63,13 @@ class KLASSINeutralCT(lib.StreamObject):
         self.e_tot_supercell = self.ct_states = None
         self.converged = False
 
+    def _make_lasci(self, *args, **kwargs):
+        return kLASCI(*args, **kwargs)
+
     def _solve_pair(self, hole, particle):
         las = self._las
-        state = kLASCI(las._scf, las.ncas, las.nelecas, ncore=las.ncore,
-                       spin_mult=1, kmesh=las.kmesh, kpts=las.kpts)
+        state = self._make_lasci(las._scf, las.ncas, las.nelecas, ncore=las.ncore,
+                                 spin_mult=1, kmesh=las.kmesh, kpts=las.kpts)
         state.nelecas_sub[hole, 1] -= 1
         state.nelecas_sub[particle, 1] += 1
         for cell in (hole, particle):
@@ -116,12 +119,21 @@ class KLASSINeutralCT(lib.StreamObject):
             raise ValueError("could not assign a unique neutral reference momentum")
         return matches[0]
 
+    def _product_contraction(self, ci, nelec_frs, states):
+        """Return the function giving (H, S) of two products.
+
+        ci is indexed [fragment][product]; states maps a product to its basis state.
+        """
+        ecore, h1, h2 = ham_2q(self._las)
+        return _product_matrix_elements(
+            h1, h2, ci, self._las.ncas_sub, nelec_frs, ecore)[0]
+
     def _matrix_elements(self, basis):
         products = [component for state in basis for component in state]
         ci, counts, weights = zip(*products)
-        ecore, h1, h2 = ham_2q(self._las)
-        contract, _ = _product_matrix_elements(
-            h1, h2, list(zip(*ci)), self._las.ncas_sub, np.stack(counts, axis=1), ecore)
+        contract = self._product_contraction(
+            list(zip(*ci)), np.stack(counts, axis=1),
+            np.repeat(np.arange(len(basis)), [len(state) for state in basis]))
         offsets = np.cumsum([0] + [len(state) for state in basis])
 
         def matrix_element(bra, ket):
