@@ -12,7 +12,7 @@ from pyscf.fci import cistring
 from pyscf.pbc import gto, scf
 from pyscf.pbc.lib import kpts_helper
 
-from mrh.my_pyscf.pbc import mcpdft, mcscf
+from mrh.my_pyscf.pbc import mcscf
 from mrh.my_pyscf.pbc.mcscf import avas, klassi, mc_ao2mo_opt
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm
 from mrh.my_pyscf.pbc.mcscf.klassi_transsym import (
@@ -39,7 +39,7 @@ from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 # Test-7: It also agrees with charged states solved independently in every cell.
 # Test-8: A kLASSCF(trans_sym=True) reference can be used directly.
 # Test-9: A high-spin charged cell gives the same result.
-# Test-10: Unsupported options, 2-RDMs and kLASSI-PDFT raise clear errors.
+# Test-10: Unsupported options and 2-RDMs raise clear errors.
 
 
 def make_n2(kmesh=(3, 1, 1)):
@@ -334,9 +334,6 @@ class KnownValues(unittest.TestCase):
                      "make_casdm2", "make_casdm2s", "make_casdm12", "make_casdm12s"):
             with self.assertRaisesRegex(NotImplementedError, "use KLASSI"):
                 getattr(lsi, name)()
-        pdft = mcpdft.kLASSIPDFT(lsi, "tPBE", grids_level=0)
-        with self.assertRaisesRegex(NotImplementedError, "use KLASSI"):
-            pdft.kernel()
 
 
 if __name__ == "__main__":

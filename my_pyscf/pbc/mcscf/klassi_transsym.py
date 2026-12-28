@@ -22,12 +22,12 @@ What is supported
     * Neutral references from kLASCI or kLASSCF, also kLASSCF(trans_sym=True).
     * kernel, kernel_kpts, spin_square, the translation checks, and the active
       1-RDMs (make_rdm1, make_rdm1s).
+    * kLASSI-PDFT with translated functionals, for example tPBE and tPBE0. It
+      uses CellTransition instead of the 2-RDM; see mcpdft/klassipdft_transsym.py.
 
 What is not supported
-    * make_rdm2, make_rdm2s, make_rdm12, make_rdm12s, and therefore
-      kLASSI-PDFT: the active 2-RDM is itself an (nk*ncas)**4 array. These raise
-      NotImplementedError; use KLASSI. An on-top density built cell by cell
-      would be needed instead.
+    * make_rdm2, make_rdm2s, make_rdm12, make_rdm12s: the active 2-RDM is itself
+      an (nk*ncas)**4 array. These raise NotImplementedError; use KLASSI.
     * Neutral charge-transfer states (KLASSINeutralCT). Moving an electron
       changes two cells in the bra and two in the ket, so up to four cells
       differ and the two integral types above are not enough.
@@ -327,6 +327,84 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0):
         return value, overlap
 
     return matrix_element
+
+
+class CellTransition:
+    """Local transition tensors of <0|O|d> for two charged product states.
+
+    State d is state 0 moved by the lattice vector of cell d. O is either
+    a^+_s a_s or the opposite-spin pair operator a^+_s a^+_o a_o a_s, where o is
+    the spin opposite to s. The second one gives the on-top pair density. Pairs
+    of equal spin vanish at a single point. A term that flips the spin of a cell
+    vanishes too, because every cell has the same M_S in all states. So there are
+    no exchange integrals or tensors here.
+
+    d = 0 (no electron moves):
+        dm1s : (2, nk, n, n), <p^+ q> of every cell
+        dm2ab : (nk, n, n, n, n), one-cell <p^+_a r^+_b s_b q_a> as [f,p,q,r,s]
+    d != 0 (one electron moves to cell x from cell y):
+        x, y, spin : the bra has one more electron of this spin on x and one less
+            on y. spin is None if the states differ by more than one electron
+            move, as for some high-spin charged cells; every element is then zero.
+        create, destroy : (n,) factors of a^+_s on x and a_s on y, with the
+            fermion sign of the hop in create
+        overlap : product of the overlaps of all other cells
+        dm1 : (nk, n, n), <r^+_o s_o> of every other cell times the overlaps of
+            the remaining cells; zero for x and y
+        create3 : (n, n, n), <p^+_s r^+_o s_o> on x as [r,s,p], times overlap
+        destroy3 : (n, n, n), <r^+_o s_o q_s> on y as [r,s,q], times overlap
+      so that
+        <a^+_s a_s> = create * destroy * overlap
+        <a^+_s a^+_o a_o a_s> = create * dm1 * destroy
+                                + create3 * destroy + create * destroy3
+    """
+
+    def __init__(self, lsi, d):
+        nkpts, n = lsi.nkpts, int(lsi.ncas_sub[0])
+        self.d = d
+        transition = CellPairTransition(
+            [np.asarray(row[0], dtype=complex) for row in lsi.ci],
+            [np.asarray(row[d], dtype=complex) for row in lsi.ci],
+            lsi.ncas_sub, lsi.nelec_frs[:, 0], lsi.nelec_frs[:, d])
+        local = transition.local_tensor
+        if d == 0:
+            self.dm1s = np.array([[local(f, [(s, True), (s, False)])
+                                   for f in range(nkpts)] for s in range(2)])
+            self.dm2ab = np.array([
+                local(f, [(0, True), (1, True), (1, False), (0, False)])
+                for f in range(nkpts)]).transpose(0, 1, 4, 2, 3)
+            return
+
+        change = lsi.nelec_frs[:, 0] - lsi.nelec_frs[:, d]
+        self.spin = None
+        if abs(change).sum() != 2:
+            return
+        (x, spin), = np.argwhere(change == 1)
+        (y, _), = np.argwhere(change == -1)
+        self.x, self.y, self.spin = x, y, spin = int(x), int(y), int(spin)
+        pair = [(1 - spin, True), (1 - spin, False)]
+        first, last = (x, spin, True, 0), (y, spin, False, 1)
+        hop_sign = transition.fermion_sign([first, last])
+
+        def sign(cell):
+            # Zero if cell x or y has no electron of the opposite spin
+            return transition.fermion_sign(
+                [first, (cell, 1 - spin, True, 2), (cell, 1 - spin, False, 3), last])
+
+        others = [f for f in range(nkpts) if f not in (x, y)]
+        overlaps = np.array([local(f, []).item() for f in others], dtype=complex)
+        self.overlap = np.prod(overlaps)
+        self.create = hop_sign * local(x, [(spin, True)])
+        self.destroy = local(y, [(spin, False)])
+        self.dm1 = np.zeros((nkpts, n, n), dtype=complex)
+        for i, f in enumerate(others):
+            # Do not divide by the overlap of cell f, which may be zero.
+            self.dm1[f] = local(f, pair) * np.prod(np.delete(overlaps, i))
+        self.create3 = (sign(x) * self.overlap
+                        * local(x, [(spin, True)] + pair).transpose(1, 2, 0))
+        # hop_sign cancels the one in create.
+        self.destroy3 = (sign(y) * hop_sign * self.overlap
+                         * local(y, pair + [(spin, False)]))
 
 
 class KLASSITransSymm(KLASSI):
