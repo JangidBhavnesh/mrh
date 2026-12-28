@@ -1,7 +1,11 @@
 #!/usr/bin/env python
 
+import gc
+import sys
 import unittest
+import weakref
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from scipy import linalg
@@ -10,12 +14,13 @@ from pyscf import lib
 from pyscf.pbc import gto, scf
 from pyscf.pbc.lib import kpts_helper
 
+from mrh.my_pyscf.pbc.mcscf import klasscf_transsym, mc_ao2mo_opt
 from mrh.my_pyscf.pbc.mcscf.klasscf import (
     PBCLASSCFNoSymm, _fixed_ci_energies, kLASSCF,
 )
 from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm, fragment_cumulant
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
-    SummedERIs, build_fragment_eris, build_summed_paaa,
+    _BlockStore, SummedERIs, build_fragment_eris, build_summed_paaa,
 )
 
 # Author: Bhavnesh Jangid
@@ -48,6 +53,10 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
 # Test-18: The CI guess equals the full-tensor guess for every guess type.
 # Test-19: The optimizer converges to the full-tensor energy, starting without
 #          CI vectors, and the full class confirms a zero gradient.
+# Test-20: Integrals kept fully or partly on disk give the same Hessian.
+# Test-21: The optimizer holds the Hessian integrals of one keyframe at a time.
+# Test-22: The optimizer builds the core Hamiltonian once, and keeps one that
+#          was set by the user.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -182,7 +191,7 @@ class KnownValues(unittest.TestCase):
         df = ModelDF()
         df.cell = cell
         mc = SimpleNamespace(_scf=SimpleNamespace(with_df=df, kpts=kpts),
-                             max_memory=4000)
+                             max_memory=4000, stdout=sys.stdout, verbose=0)
         sign = np.array([1, 1, 1, -1, -1])
         kconserv = kpts_helper.get_kconserv(cell, kpts)
         eris = np.asarray([
@@ -494,6 +503,69 @@ class KnownValues(unittest.TestCase):
                 self.assertAlmostEqual(new.e_tot, np.real(old.e_tot), 8)
                 gradient = old.get_grad(mo_coeff=new.mo_coeff, ci=new.ci)
                 self.assertLess(np.linalg.norm(gradient), 2e-6)
+
+    def test_integrals_on_disk(self):
+        rng = np.random.default_rng(11)
+        mo, ci = random_mos(kmf), random_ci(1, rng)
+        las = kLASSCF(kmf, 1, (1, 0), kmesh=kmesh, ncore=1, trans_sym=True)
+        ref = las.get_hop(mo_coeff=mo, ci=ci)
+        size = ref.eris.blocks.ram_bytes
+        self.assertEqual(ref.eris.blocks.disk_bytes, 0)
+        x = rng.standard_normal(ref.ugg.nvar_tot).astype(complex)
+
+        # A budget of zero, and one that holds half of the blocks.
+        for budget in (0.0, size / 2):
+            with self.subTest(budget=budget), patch.object(
+                    mc_ao2mo_opt, "_BlockStore",
+                    side_effect=lambda _: _BlockStore(budget)):
+                hop = las.get_hop(mo_coeff=mo, ci=ci)
+                blocks = hop.eris.blocks
+                self.assertLessEqual(blocks.ram_bytes, budget)
+                self.assertGreater(blocks.disk_bytes, 0)
+                self.assertEqual(blocks.ram_bytes + blocks.disk_bytes, size)
+                self.assertEqual(blocks.ram_bytes > 0, budget > 0)
+                np.testing.assert_allclose(hop._matvec(x), ref._matvec(x), atol=1e-11)
+                np.testing.assert_allclose(
+                    hop._get_Hdiag(), ref._get_Hdiag(), atol=1e-11)
+
+        las.max_memory = 0
+        blocks = las.get_hop(mo_coeff=mo, ci=ci).eris.blocks
+        self.assertEqual((blocks.ram_bytes, blocks.disk_bytes), (0, size))
+
+    def test_kernel_frees_integrals(self):
+        alive, counts = weakref.WeakSet(), []
+
+        class Tracked(SummedERIs):
+            def __init__(self, *args, **kwargs):
+                counts.append(len(alive))
+                alive.add(self)
+                super().__init__(*args, **kwargs)
+
+        las = make_las()
+        las.max_cycle_macro = 3
+        gc.disable()  # a reference cycle would also keep the arrays alive
+        try:
+            with patch.object(klasscf_transsym, "SummedERIs", Tracked):
+                las.kernel(mo_coeff=random_mos(kmf))
+        finally:
+            gc.enable()
+        self.assertGreater(len(counts), 1)
+        self.assertEqual(counts, [0] * len(counts))
+
+    def test_kernel_core_hamiltonian(self):
+        las, mo = make_las(), random_mos(kmf)
+        las.max_cycle_macro = 1
+        with patch.object(kmf, "get_hcore", wraps=kmf.get_hcore) as get_hcore:
+            las.kernel(mo_coeff=mo)
+            self.assertEqual(get_hcore.call_count, 1)
+        self.assertNotIn("get_hcore", las.__dict__)
+
+        # A Hamiltonian set by the user is used, and is still there afterwards.
+        shifted = np.asarray(kmf.get_hcore()) + 0.1 * np.asarray(kmf.get_ovlp())
+        user = las.get_hcore = lambda *args, **kwargs: shifted
+        las.kernel(mo_coeff=mo)
+        self.assertIs(las.get_hcore, user)
+        self.assertAlmostEqual(las.e_tot, las.fixed_ci_energy(), 9)
 
 
 if __name__ == "__main__":
