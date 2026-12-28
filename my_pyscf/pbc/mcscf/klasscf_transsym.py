@@ -635,6 +635,70 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         gci = self.get_grad_ci(mo_coeff, ci, veff_kpts=veff_kpts, h2frag=h2frag)
         return ugg.pack_gradient(gorb, gci)
 
+    def get_init_guess_ci(self, mo_coeff=None, h2eff_sub=None, ci0=None,
+                          eri_cas=None, gtype=None):
+        """One guess vector for all cells, of the type in init_guess_ci.
+
+        A reference-cell vector in ci0 is kept. eri_cas is h2frag.
+        """
+        cell = self.ref_cell
+        if ci0 is not None and ci0[cell] is not None and ci0[cell][0] is not None:
+            return self._share_ci(ci0[cell][0])
+        mo_coeff = np.asarray(self.mo_coeff if mo_coeff is None else mo_coeff)
+        gtype = (self.init_guess_ci if gtype is None else gtype).lower()
+        box, norb = self.fciboxes[cell], self.ncas
+        solver = box.fcisolvers[0]
+        nelec = box._get_nelec(solver, self.nelecas_sub[cell])
+        shape = [cistring.num_strings(norb, n) for n in nelec]
+        if "aufbau" in gtype:
+            c = np.asarray(box.get_aufbau_guess(norb, self.nelecas_sub[cell])[0])
+            c = c.reshape(shape)
+            if "aufbau1" not in gtype:
+                return self._share_ci(c)
+            casdm1s = self.states_make_casdm1s_sub(ci=[[c]])[0][0]
+        elif "vac" in gtype:
+            casdm1s = np.zeros((2, norb, norb))
+        else:
+            raise NotImplementedError(f"CI init guess of type {gtype}")
+        h2frag = self.get_h2frag(mo_coeff) if eri_cas is None else eri_cas
+        veff = self.get_veff(self.cell, dm_kpts=self.make_dm1s_kpts(mo_coeff, casdm1s))
+        h1frag = self.get_h1frag(mo_coeff, casdm1s, veff, h2frag)
+        hdiag = solver.make_hdiag_csf(h1frag, h2frag, norb, nelec)
+        guess = solver.get_init_guess(norb, nelec, solver.nroots, hdiag)
+        return self._share_ci(np.asarray(guess).reshape(shape))
+
+    def _share_ci(self, c):
+        """List over cells in which every cell has its own copy of c."""
+        return [[np.array(c)] for _ in range(self.nfrags)]
+
+    # Hooks called by klasscf.kernel; "h2eff" there is h2frag here.
+
+    def _get_optimizer_eris(self, mo_coeff):
+        return self.get_h2frag(mo_coeff)
+
+    def _make_keyframe_densities(self, mo_coeff, ci):
+        casdm1s = self.states_make_casdm1s_sub(ci=[[self.get_ref_ci(ci)]])[0][0]
+        dm1s_kpts = self.make_dm1s_kpts(mo_coeff, casdm1s)
+        veff_kpts = self.get_veff(self.cell, dm_kpts=dm1s_kpts)
+        return ([casdm1s[None]] * self.nfrags, [casdm1s] * self.nfrags,
+                dm1s_kpts, veff_kpts)
+
+    def _ci_cycle(self, mo_coeff, ci0, veff_kpts, h2frag, casdm1frs, log):
+        """Solve the CI problem of the reference cell and share the result."""
+        cell = self.ref_cell
+        h1frag = self.get_h1frag(mo_coeff, casdm1frs[cell][0], veff_kpts, h2frag)
+        energy, (c,) = self.fciboxes[cell].kernel(
+            h1frag[None], h2frag, self.ncas, self.nelecas_sub[cell],
+            ci0=[self.get_ref_ci(ci0)], verbose=log,
+            max_memory=max(400, self.max_memory - lib.current_memory()[0]))
+        return [energy] * self.nfrags, self._share_ci(c)
+
+    def _fixed_ci_energies(self, mo_coeff, ci, h2frag):
+        """Total, root, and active energies per cell, as klasscf returns them."""
+        e_tot, e_cas = self._energy_parts(np.asarray(mo_coeff), ci, h2frag)
+        return (e_tot, np.array([e_tot]), np.array([e_cas]),
+                [[np.zeros(1)] for _ in range(self.nfrags)])
+
     def fixed_ci_energy(self, mo_coeff=None, ci=None, h2frag=None):
         """Energy per cell at fixed orbitals and CI.
 
@@ -649,16 +713,20 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         mo_coeff = np.asarray(mo_coeff)
         if h2frag is None:
             h2frag = self.get_h2frag(mo_coeff)
+        return self._energy_parts(mo_coeff, ci, h2frag)[0]
+
+    def _energy_parts(self, mo_coeff, ci, h2frag):
+        """Total and active energy per cell."""
         casdm1s, casdm2 = self.make_ref_casdm12(ci)
-        h1e_kpts, energy = self.h1e_kpts_for_cas(mo_coeff=mo_coeff)
-        energy += np.einsum("kpq,pq->", h1e_kpts, casdm1s.sum(axis=0))
+        h1e_kpts, energy_core = self.h1e_kpts_for_cas(mo_coeff=mo_coeff)
+        energy = np.einsum("kpq,pq->", h1e_kpts, casdm1s.sum(axis=0))
 
         dm = self.make_dm1s_kpts(mo_coeff, casdm1s, include_core=False)
         veff = self.get_veff(self.cell, dm_kpts=dm)
         energy += 0.5 * np.einsum("skuv,skvu->", veff, dm)
         energy /= self.nkpts
         energy += 0.5 * np.vdot(h2frag.conj(), fragment_cumulant(casdm1s, casdm2))
-        return float(energy.real)
+        return float((energy + energy_core / self.nkpts).real), float(energy.real)
 
     def state_average_(self, *args, **kwargs):
         raise NotImplementedError(
@@ -673,13 +741,12 @@ for _name in (
         # Integrals and Hamiltonians
         "get_h2cas", "h2e_for_cas", "get_h2eff", "ao2mo", "_get_h2eff_df",
         "get_h2eff_slice", "h1e_for_las", "get_h1las", "get_h1eff",
-        # Energies and CI guess
+        # Energies
         "energy_elec", "states_energy_elec",
-        "get_init_guess_ci",
         # Density matrices of the complete active space
         "states_make_casdm2", "state_make_casdm2", "make_casdm2",
         "make_casdm2s", "make_casdm3", "make_casdm3s",
-        # Derivatives and optimization
-        "kernel", "lassi"):
+        # State interaction
+        "lassi"):
     setattr(PBCLASSCFTransSymm, _name, _not_implemented(_name))
 del _name
