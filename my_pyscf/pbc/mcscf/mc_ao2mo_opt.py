@@ -7,6 +7,8 @@ Pair factors spill to a temporary HDF5 file when their RAM budget is full.
 
 # Author: Bhavnesh Jangid
 
+from itertools import groupby
+
 import numpy as np
 
 from pyscf import lib
@@ -125,16 +127,29 @@ class _PairCache:
         self._finished()
 
 
-def _transform_pairs(mydf, mo, kpts, cache, workspace_bytes):
+def _iter_pair_factors(mydf, mo, kpts, workspace_bytes, mo_right=None):
+    """Yield (pair, L[Q,p,q] block, sign) for all k-point pairs, pair by pair.
+
+    p runs over mo and q over mo_right (default: mo).
+    """
+    if mo_right is None:
+        mo_right = mo
     nkpts, nao, nmo = mo.shape
+    nright = mo_right.shape[2]
     # Bound the complex AO buffer, transformed block, and unpacking workspace.
     rows = max(1, min(mydf.blockdim, int(workspace_bytes // (64 * (nao**2 + nmo**2)))))
     for pair in np.ndindex((nkpts, nkpts)):
-        _, _, combined, orbital_slice = _conc_mos(mo[pair[0]], mo[pair[1]])
+        _, _, combined, orbital_slice = _conc_mos(mo[pair[0]], mo_right[pair[1]])
         for real, imag, sign in mydf.sr_loop(kpts[list(pair)], workspace_bytes / 1e6,
                                           False, rows):
             transformed = _ao2mo.r_e2(real + 1j * imag, combined, orbital_slice, [], None)
-            cache.append(pair, transformed.reshape(-1, nmo, nmo), sign)
+            yield pair, transformed.reshape(-1, nmo, nright), sign
+
+
+def _transform_pairs(mydf, mo, kpts, cache, workspace_bytes):
+    for pair, block, sign in _iter_pair_factors(mydf, mo, kpts, workspace_bytes):
+        cache.append(pair, block, sign)
+    for pair in np.ndindex((len(kpts),) * 2):
         if pair not in cache.naux:
             raise ValueError(f'No DF auxiliary factors for k-point pair {pair}')
     cache.finish()
@@ -315,6 +330,218 @@ def build_cas_eris(mc, mo_cas_kpts, kconserv=None):
         return output
     finally:
         cache._finished()
+
+
+def _joined_pair_factors(*args, **kwargs):
+    """As _iter_pair_factors, but yield all auxiliary rows of a pair at once."""
+    pairs = _iter_pair_factors(*args, **kwargs)
+    for pair, blocks in groupby(pairs, key=lambda item: item[0]):
+        blocks = [(block, sign) for _, block, sign in blocks]
+        yield (pair, np.concatenate([block for block, _ in blocks]),
+               np.concatenate([np.full(len(block), sign) for block, sign in blocks]))
+
+
+def _fragment_factors(mc, mo_cas_kpts, kconserv, workspace_bytes):
+    """Sum active DF factors over the pairs of each momentum transfer.
+
+    A transfer is labelled by k4 as a function of k3, as in _transfer_groups.
+    Returns ({transfer: Z[Q,p,q]}, {transfer: sign[Q]}).
+    """
+    factors, signs = {}, {}
+    npairs = 0
+    for pair, factor, sign in _joined_pair_factors(
+            mc._scf.with_df, mo_cas_kpts, mc._scf.kpts, workspace_bytes):
+        transfer = tuple(int(k) for k in kconserv[pair])
+        if transfer not in factors:
+            factors[transfer], signs[transfer] = factor, sign
+        elif np.array_equal(sign, signs[transfer]):
+            factors[transfer] += factor
+        else:
+            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+        npairs += 1
+    if npairs != len(kconserv)**2:
+        raise ValueError('No DF auxiliary factors for some k-point pairs')
+    return factors, signs
+
+
+def _signed_opposite(factors, signs, kconserv, transfer):
+    """Factors of the conserving right-hand pairs, times the row signs."""
+    opposite = tuple(int(k) for k in kconserv[0, transfer[0]])
+    if not np.array_equal(signs[transfer], signs[opposite]):
+        raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+    return factors[opposite] * signs[opposite][:, None, None]
+
+
+def build_summed_paaa(mc, mo_kpts, ncore, ncas, kconserv=None):
+    """Build paaa summed over two momenta, without the nk^3 blocks.
+
+        P[k1][p,x,s,t] = sum_(k2,k3) (p k1, x k2 | s k3, t k4)
+
+    including the periodic 1/nk factor. This is all the orbital gradient of a
+    translation-symmetric LAS state needs, because its cumulant blocks do not
+    depend on k. Memory is O(nk naux n^2 + nk nmo n^3).
+
+    args:
+        mc : KLASSCF object
+        mo_kpts : (nk, nao, nmo) orbitals
+    Returns:
+        (nk, nmo, nact, nact, nact) complex array
+    """
+    mydf = mc._scf.with_df
+    kpts = np.asarray(mc._scf.kpts)
+    mo_kpts = np.asarray(mo_kpts, dtype=complex)
+    nkpts, _, nmo = mo_kpts.shape
+    if len(kpts) != nkpts or not 0 <= ncore < ncore + ncas <= nmo:
+        raise ValueError('Invalid k-point or active-space dimensions')
+    if mydf._cderi is None:
+        mydf.build()
+    if kconserv is None:
+        kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+    workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+    mo_cas = mo_kpts[:, :, ncore:ncore + ncas]
+    factors, signs = _fragment_factors(mc, mo_cas, kconserv, workspace_bytes)
+    right = {transfer: _signed_opposite(factors, signs, kconserv, transfer)
+             for transfer in factors}
+
+    paaa = np.zeros((nkpts, nmo * ncas, ncas**2), dtype=complex)
+    for pair, factor, sign in _joined_pair_factors(
+            mydf, mo_kpts, kpts, workspace_bytes, mo_right=mo_cas):
+        transfer = tuple(int(k) for k in kconserv[pair])
+        # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+        paaa[pair[0]] += (factor.reshape(-1, nmo * ncas).T
+                          @ right[transfer].reshape(-1, ncas**2))
+    return paaa.reshape(nkpts, nmo, ncas, ncas, ncas) / nkpts
+
+
+class SummedERIs:
+    """Momentum-summed ERIs and their derivatives for orbital rotations.
+
+    The cumulant of a translation-symmetric LAS state does not depend on k, so
+    its Hessian needs only
+
+        P[k1][p,b,c,d] = sum_(k2,k3) (p k1, b k2 | c k3, d k4)
+
+    (paaa, see build_summed_paaa) and dP under C(k) -> C(k)(1 + kappa(k)).
+    The rotation of b needs ppaa summed over k3. The rotations of c and d are
+    applied to the DF factors, so papa and paap blocks are never formed.
+
+    Attributes:
+        ppaa : (nk, nk, nmo, nmo, nact, nact), labels k1 and k2, summed over k3
+        paaa : (nk, nmo, nact, nact, nact), as from build_summed_paaa
+        pa, ap : {(ki, kj): L[Q,p,q]} with the second or first orbital active
+
+    Memory is O(nk^2 (nmo^2 n^2 + naux nmo n)), held in RAM. The periodic 1/nk
+    factor is included.
+    """
+
+    def __init__(self, mc, mo_kpts, ncore, ncas, kconserv=None):
+        mydf = mc._scf.with_df
+        kpts = np.asarray(mc._scf.kpts)
+        mo_kpts = np.asarray(mo_kpts, dtype=complex)
+        nkpts, _, nmo = mo_kpts.shape
+        if len(kpts) != nkpts or not 0 <= ncore < ncore + ncas <= nmo:
+            raise ValueError('Invalid k-point or active-space dimensions')
+        if mydf._cderi is None:
+            mydf.build()
+        if kconserv is None:
+            kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+        self.nkpts, self.nmo, self.ncas = nkpts, nmo, ncas
+        self.active = active = slice(ncore, ncore + ncas)
+        self.kconserv = kconserv
+        self.pa, self.ap = {}, {}
+        self.ppaa = np.empty((nkpts, nkpts, nmo, nmo, ncas, ncas), dtype=complex)
+
+        workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+        factors, self.signs = _fragment_factors(
+            mc, mo_kpts[:, :, active], kconserv, workspace_bytes)
+        right = {transfer: _signed_opposite(factors, self.signs, kconserv, transfer)
+                 for transfer in factors}
+        for pair, factor, _ in _joined_pair_factors(
+                mydf, mo_kpts, kpts, workspace_bytes):
+            # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+            self.ppaa[pair] = np.tensordot(
+                factor, right[self._transfer(pair)], axes=(0, 0)) / nkpts
+            self.pa[pair] = factor[:, :, active].copy()
+            self.ap[pair] = factor[:, active].copy()
+        self.paaa = self.ppaa[:, :, :, active].sum(axis=1)
+
+    def _transfer(self, pair):
+        return tuple(int(k) for k in self.kconserv[pair])
+
+    def paaa_derivative(self, kappa):
+        """First-order change of paaa for C(k) -> C(k)(1 + kappa(k))."""
+        kappa = np.asarray(kappa)
+        _check_shape(kappa, (self.nkpts, self.nmo, self.nmo), label='kappa')
+        nkpts, nmo, ncas = self.nkpts, self.nmo, self.ncas
+        rotated = kappa[:, :, self.active]
+
+        # Bra index p, then ket index b.
+        result = np.stack([np.tensordot(k.conj(), p, axes=(0, 0))
+                           for k, p in zip(kappa, self.paaa)])
+        for k1, k2 in np.ndindex(nkpts, nkpts):
+            result[k1] += np.einsum('pxcd,xb->pbcd', self.ppaa[k1, k2],
+                                    rotated[k2], optimize=True)
+
+        # Indices c (bra) and d (ket): rotate the summed right-hand factors.
+        factors = {}
+        for pair, pa in self.pa.items():
+            k3, k4 = pair
+            change = rotated[k3].conj().T @ pa + self.ap[pair] @ rotated[k4]
+            transfer = self._transfer(pair)
+            if transfer in factors:
+                factors[transfer] += change
+            else:
+                factors[transfer] = change
+        right = {transfer: _signed_opposite(factors, self.signs, self.kconserv, transfer)
+                 for transfer in factors}
+        for pair, pa in self.pa.items():
+            change = pa.reshape(-1, nmo * ncas).T @ right[
+                self._transfer(pair)].reshape(-1, ncas**2)
+            result[pair[0]] += change.reshape(nmo, ncas, ncas, ncas) / nkpts
+        return result
+
+
+def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
+    """Build the Wannier ERIs of one cell without the full active space.
+
+    The Wannier orbitals are Fourier sums of mo_cas_kpts, so the phases of a
+    common cell cancel by momentum conservation and every cell gives
+
+        W[p,q,r,s] = nk^-3 sum_t sum_Q sign[Q] Z[t][Q,p,q] Z[-t][Q,r,s]
+        Z[t][Q,p,q] = sum_(k1,k2 with transfer t) L[k1,k2][Q,p,q]
+
+    Memory is O(nk naux n^2) for Z and O(n^4) for the result. This equals any
+    diagonal cell block of get_h2cas.
+
+    args:
+        mc : KLASSCF object
+        mo_cas_kpts : (nk, nao, nact) active orbitals
+    Returns:
+        (nact,)*4 array
+    """
+    mydf = mc._scf.with_df
+    kpts = np.asarray(mc._scf.kpts)
+    mo_cas_kpts = np.asarray(mo_cas_kpts)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    if len(kpts) != nkpts or ncas < 1:
+        raise ValueError('Invalid k-point or active-space dimensions')
+    if mydf._cderi is None:
+        mydf.build()
+    if kconserv is None:
+        kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+    workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+
+    factors, signs = _fragment_factors(
+        mc, mo_cas_kpts.astype(complex), kconserv, workspace_bytes)
+    eri = np.zeros((ncas**2, ncas**2), dtype=complex)
+    for transfer, left in factors.items():
+        right = _signed_opposite(factors, signs, kconserv, transfer)
+        # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+        eri += left.reshape(-1, ncas**2).T @ right.reshape(-1, ncas**2)
+    eri = eri.reshape((ncas,) * 4) / nkpts**3
+    if gamma_point(kpts) and not np.iscomplexobj(mo_cas_kpts):
+        eri = eri.real
+    return eri
 
 
 def transform_eri_kpts_to_wannier(eri_kpts, mo_phase, kconserv):

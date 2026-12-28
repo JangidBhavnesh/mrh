@@ -130,8 +130,11 @@ class KLASSCF_UnitaryGroupGenerators(MolecularLASSCF_UnitaryGroupGenerators):
         self.ci = ci
         super().__init__(klas, mo_coeff, ci)
 
-    def _init_orb(self, klas, mo_coeff, ci):
-        """Build the k-diagonal and projected active-active coordinates."""
+    def _init_external_orb(self, klas):
+        """Build the masks of the k-diagonal coordinates outside active-active.
+
+        Returns the boolean mask of orbitals that are not frozen.
+        """
         self.ncore = klas.ncore
         ncore = self.ncore
         ncas = klas.ncas
@@ -157,7 +160,14 @@ class KLASSCF_UnitaryGroupGenerators(MolecularLASSCF_UnitaryGroupGenerators):
             orb_idx, (self.nkpts, self.nmo, self.nmo),
         ).copy()
         self.nfrz_orb_idx = self.uniq_orb_idx.copy()
+        return nonfrozen
 
+    def _init_orb(self, klas, mo_coeff, ci):
+        """Build the k-diagonal and projected active-active coordinates."""
+        nonfrozen = self._init_external_orb(klas)
+        ncore = self.ncore
+        ncas = klas.ncas
+        nocc = ncore + ncas
         mo_phase = self._mo_phase_input
         if mo_phase is None:
             mo_phase = getattr(klas, "mo_phase", None)
@@ -4048,18 +4058,21 @@ def kLASSCF(
         kpts=None, trans_sym=False, ref_cell=0):
     """Create a periodic LASSCF macro/micro optimizer.
 
-    Translation-adapted response equations are not implemented, so the public
-    optimizer requires ``trans_sym=False``.
+    trans_sym=True returns PBCLASSCFTransSymm, which shares one CI vector
+    between all cells. It is under development: methods that are not finished
+    raise NotImplementedError. ref_cell selects its reference cell.
     """
-    if trans_sym:
-        raise NotImplementedError(
-            "translation-adapted k-LASSCF optimization is not implemented"
-        )
     klas = kLASCI(
         kmf, ncas, nelecas, ncore=ncore, spin_mult=spin_mult,
         kmesh=kmesh, kpts=kpts, trans_sym=False,
-        ref_cell=ref_cell,
+        ref_cell=0 if trans_sym else ref_cell,
     )
+    if trans_sym:
+        # Imported here because klasscf_transsym imports this module.
+        from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
+        klas.__class__ = PBCLASSCFTransSymm
+        klas.set_ref_cell(ref_cell)
+        return klas.check_trans_symm()
     klas.__class__ = PBCLASSCFNoSymm
     return klas
 
