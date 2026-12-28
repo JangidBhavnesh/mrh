@@ -293,6 +293,16 @@ KLASCI = kLASCIPDFT
 KLASSCF = kLASSCFPDFT
 
 
-from mrh.my_pyscf.pbc.mcpdft.klassipdft import kLASSIPDFT
+def kLASSIPDFT(lsi, ot, **kwargs):
+    """kLASSI-PDFT on a converged KLASSI or KLASSITransSymm object.
+
+    For KLASSITransSymm the active 2-RDM is not built.
+    """
+    from mrh.my_pyscf.pbc.mcpdft.klassipdft import kLASSIPDFT as PDFT
+    from mrh.my_pyscf.pbc.mcpdft.klassipdft_transsym import kLASSIPDFTTransSymm
+    from mrh.my_pyscf.pbc.mcscf.klassi_transsym import KLASSITransSymm
+    if isinstance(lsi, KLASSITransSymm):
+        PDFT = kLASSIPDFTTransSymm
+    return PDFT(lsi, ot, **kwargs)
 
 KLASSI = kLASSIPDFT
