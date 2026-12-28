@@ -7,6 +7,8 @@ Pair factors spill to a temporary HDF5 file when their RAM budget is full.
 
 # Author: Bhavnesh Jangid
 
+from itertools import groupby
+
 import numpy as np
 
 from pyscf import lib
@@ -125,7 +127,8 @@ class _PairCache:
         self._finished()
 
 
-def _transform_pairs(mydf, mo, kpts, cache, workspace_bytes):
+def _iter_pair_factors(mydf, mo, kpts, workspace_bytes):
+    """Yield (pair, L[Q,p,q] block, sign) for all k-point pairs, pair by pair."""
     nkpts, nao, nmo = mo.shape
     # Bound the complex AO buffer, transformed block, and unpacking workspace.
     rows = max(1, min(mydf.blockdim, int(workspace_bytes // (64 * (nao**2 + nmo**2)))))
@@ -134,7 +137,13 @@ def _transform_pairs(mydf, mo, kpts, cache, workspace_bytes):
         for real, imag, sign in mydf.sr_loop(kpts[list(pair)], workspace_bytes / 1e6,
                                           False, rows):
             transformed = _ao2mo.r_e2(real + 1j * imag, combined, orbital_slice, [], None)
-            cache.append(pair, transformed.reshape(-1, nmo, nmo), sign)
+            yield pair, transformed.reshape(-1, nmo, nmo), sign
+
+
+def _transform_pairs(mydf, mo, kpts, cache, workspace_bytes):
+    for pair, block, sign in _iter_pair_factors(mydf, mo, kpts, workspace_bytes):
+        cache.append(pair, block, sign)
+    for pair in np.ndindex((len(kpts),) * 2):
         if pair not in cache.naux:
             raise ValueError(f'No DF auxiliary factors for k-point pair {pair}')
     cache.finish()
@@ -315,6 +324,70 @@ def build_cas_eris(mc, mo_cas_kpts, kconserv=None):
         return output
     finally:
         cache._finished()
+
+
+def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
+    """Build the Wannier ERIs of one cell without the full active space.
+
+    The Wannier orbitals are Fourier sums of mo_cas_kpts, so the phases of a
+    common cell cancel by momentum conservation and every cell gives
+
+        W[p,q,r,s] = nk^-3 sum_t sum_Q sign[Q] Z[t][Q,p,q] Z[-t][Q,r,s]
+        Z[t][Q,p,q] = sum_(k1,k2 with transfer t) L[k1,k2][Q,p,q]
+
+    Memory is O(nk naux n^2) for Z and O(n^4) for the result. This equals any
+    diagonal cell block of get_h2cas.
+
+    args:
+        mc : KLASSCF object
+        mo_cas_kpts : (nk, nao, nact) active orbitals
+    Returns:
+        (nact,)*4 array
+    """
+    mydf = mc._scf.with_df
+    kpts = np.asarray(mc._scf.kpts)
+    mo_cas_kpts = np.asarray(mo_cas_kpts)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    if len(kpts) != nkpts or ncas < 1:
+        raise ValueError('Invalid k-point or active-space dimensions')
+    if mydf._cderi is None:
+        mydf.build()
+    if kconserv is None:
+        kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+    workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+
+    # A transfer t is labelled by k4 as a function of k3, as in _transfer_groups.
+    factors, signs = {}, {}
+    pairs = _iter_pair_factors(
+        mydf, mo_cas_kpts.astype(complex), kpts, workspace_bytes)
+    npairs = 0
+    for pair, blocks in groupby(pairs, key=lambda item: item[0]):
+        blocks = [(block, sign) for _, block, sign in blocks]
+        factor = np.concatenate([block for block, _ in blocks])
+        sign = np.concatenate([np.full(len(block), s) for block, s in blocks])
+        transfer = tuple(int(k) for k in kconserv[pair])
+        if transfer not in factors:
+            factors[transfer], signs[transfer] = factor, sign
+        elif np.array_equal(sign, signs[transfer]):
+            factors[transfer] += factor
+        else:
+            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+        npairs += 1
+    if npairs != nkpts**2:
+        raise ValueError('No DF auxiliary factors for some k-point pairs')
+
+    eri = np.zeros((ncas**2, ncas**2), dtype=complex)
+    for transfer, left in factors.items():
+        opposite = tuple(int(k) for k in kconserv[0, transfer[0]])
+        if not np.array_equal(signs[transfer], signs[opposite]):
+            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+        right = factors[opposite] * signs[opposite][:, None, None]
+        # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+        eri += left.reshape(-1, ncas**2).T @ right.reshape(-1, ncas**2)
+    eri = eri.reshape((ncas,) * 4) / nkpts**3
+    if gamma_point(kpts) and not np.iscomplexobj(mo_cas_kpts):
+        eri = eri.real
+    return eri
 
 
 def transform_eri_kpts_to_wannier(eri_kpts, mo_phase, kconserv):

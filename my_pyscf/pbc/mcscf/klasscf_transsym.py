@@ -9,6 +9,7 @@ import numpy as np
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
 from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm
+from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 
 # Author: Bhavnesh Jangid
 
@@ -59,6 +60,13 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
             raise ValueError(
                 f"all cells must have the same spin multiplicity; got {sorted(smults)}")
         return self
+
+    def get_h2frag(self, mo_coeff=None):
+        """Two-electron integrals of one cell in the Wannier basis, (ncas,)*4."""
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        active = slice(self.ncore, self.ncore + self.ncas)
+        return build_fragment_eris(self, np.asarray(mo_coeff)[:, :, active])
 
     def state_average_(self, *args, **kwargs):
         raise NotImplementedError(

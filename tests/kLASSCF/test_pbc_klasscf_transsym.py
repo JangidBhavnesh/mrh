@@ -1,13 +1,17 @@
 #!/usr/bin/env python
 
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
+from scipy import linalg
 
 from pyscf.pbc import gto, scf
+from pyscf.pbc.lib import kpts_helper
 
 from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm, kLASSCF
 from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
+from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 
 # Author: Bhavnesh Jangid
 
@@ -15,9 +19,10 @@ from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
 # Test-2: Several roots, a charged cell, and unequal cells are rejected.
 # Test-3: Unfinished methods raise instead of using full-tensor parent code.
 # Test-4: kLASSCF selects the class from trans_sym.
+# Test-5: The one-cell integrals equal every diagonal cell block of get_h2cas.
 
 kmf = None
-kmesh = (2, 1, 1)
+kmesh = (3, 1, 1)
 
 
 def setUpModule():
@@ -46,6 +51,17 @@ def make_las(**kwargs):
     return PBCLASSCFTransSymm(kmf, 2, (1, 1), kmesh=kmesh, **kwargs)
 
 
+def random_mos(mf, seed=1):
+    """Mix all orbitals by a different complex unitary at each k-point."""
+    rng = np.random.default_rng(seed)
+    mos = []
+    for c in mf.mo_coeff:
+        x = rng.standard_normal((2, c.shape[1], c.shape[1]))
+        x = x[0] + 1j * x[1]
+        mos.append(c @ linalg.expm(0.3 * (x - x.conj().T)))
+    return np.asarray(mos)
+
+
 class KnownValues(unittest.TestCase):
 
     def test_reference_cell(self):
@@ -54,7 +70,7 @@ class KnownValues(unittest.TestCase):
         self.assertTrue(las.trans_sym)
         self.assertEqual(las.ref_cell, 1)
         with self.assertRaisesRegex(ValueError, "ref_cell"):
-            make_las(ref_cell=2)
+            make_las(ref_cell=3)
 
     def test_rejects_unsupported_states(self):
         las = make_las()
@@ -91,11 +107,49 @@ class KnownValues(unittest.TestCase):
         self.assertIs(type(las), PBCLASSCFTransSymm)
         self.assertEqual(las.ref_cell, 1)
         with self.assertRaisesRegex(ValueError, "ref_cell"):
-            kLASSCF(kmf, 2, (1, 1), kmesh=kmesh, trans_sym=True, ref_cell=2)
+            kLASSCF(kmf, 2, (1, 1), kmesh=kmesh, trans_sym=True, ref_cell=3)
 
         old = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh)
         self.assertIs(type(old), PBCLASSCFNoSymm)
         self.assertIsNone(old.ref_cell)
+
+    def test_fragment_integrals(self):
+        mo = random_mos(kmf)
+        old = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh)
+        full = old.get_h2cas(mo)
+        for cell in range(3):
+            h2 = make_las(ref_cell=cell).get_h2frag(mo)
+            s = slice(2 * cell, 2 * cell + 2)
+            np.testing.assert_allclose(h2, full[s, s, s, s], atol=1e-11)
+
+    def test_fragment_integrals_negative_factors(self):
+        """Low-dimensional DF has rows with negative sign; use a model of it."""
+        cell, kpts, nao, naux = kmf.cell, kmf.kpts, 2, 5
+        rng = np.random.default_rng(2)
+        x = rng.standard_normal((2, 3, 3, naux, nao, nao))
+        factors = x[0] + 1j * x[1]
+
+        class ModelDF:
+            _cderi = True
+            blockdim = 240
+
+            def sr_loop(self, pair, *args):
+                i, j = (int(np.argmin(np.linalg.norm(kpts - k, axis=1))) for k in pair)
+                block = factors[i, j].reshape(naux, -1)
+                yield block[:3].real, block[:3].imag, 1
+                yield block[3:].real, block[3:].imag, -1
+
+        df = ModelDF()
+        df.cell = cell
+        mc = SimpleNamespace(_scf=SimpleNamespace(with_df=df, kpts=kpts),
+                             max_memory=4000)
+        mo = np.asarray([np.eye(nao)] * 3, dtype=complex)
+        sign = np.array([1, 1, 1, -1, -1])
+        kconserv = kpts_helper.get_kconserv(cell, kpts)
+        ref = sum(np.einsum("Lpq,Lrs,L->pqrs", factors[a, b],
+                            factors[c, kconserv[a, b, c]], sign)
+                  for a, b, c in np.ndindex(3, 3, 3)) / 27
+        np.testing.assert_allclose(build_fragment_eris(mc, mo), ref, atol=1e-12)
 
 
 if __name__ == "__main__":
