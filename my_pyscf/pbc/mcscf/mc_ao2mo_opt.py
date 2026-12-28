@@ -127,10 +127,11 @@ class _PairCache:
         self._finished()
 
 
-def _iter_pair_factors(mydf, mo, kpts, workspace_bytes, mo_right=None):
+def _iter_pair_factors(mydf, mo, kpts, workspace_bytes, mo_right=None, pairs=None):
     """Yield (pair, L[Q,p,q] block, sign) for all k-point pairs, pair by pair.
 
-    p runs over mo and q over mo_right (default: mo).
+    p runs over mo and q over mo_right (default: mo). pairs selects the k-point
+    pairs and their order (default: all pairs).
     """
     if mo_right is None:
         mo_right = mo
@@ -138,7 +139,9 @@ def _iter_pair_factors(mydf, mo, kpts, workspace_bytes, mo_right=None):
     nright = mo_right.shape[2]
     # Bound the complex AO buffer, transformed block, and unpacking workspace.
     rows = max(1, min(mydf.blockdim, int(workspace_bytes // (64 * (nao**2 + nmo**2)))))
-    for pair in np.ndindex((nkpts, nkpts)):
+    if pairs is None:
+        pairs = np.ndindex((nkpts, nkpts))
+    for pair in pairs:
         _, _, combined, orbital_slice = _conc_mos(mo[pair[0]], mo_right[pair[1]])
         for real, imag, sign in mydf.sr_loop(kpts[list(pair)], workspace_bytes / 1e6,
                                           False, rows):
@@ -670,6 +673,89 @@ def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
     if gamma_point(kpts) and not np.iscomplexobj(mo_cas_kpts):
         eri = eri.real
     return eri
+
+
+def build_cell_pair_eris(mc, mo_cas_kpts, kconserv=None):
+    """Active Bloch ERIs summed over one momentum, without the nk^3 blocks.
+
+        ppaa[k1,k2] = sum_k3 (a k1, b k2 | c k3, d k4)
+        paap[k1,k4] = sum_k2 (a k1, b k2 | c k3, d k4)
+
+    including the periodic 1/nk factor. Their Fourier transforms are the Wannier
+    ERIs (c a|f f) and (c f|f a) for any three cells c, a and f.
+
+    A momentum transfer and its opposite are read together, so every DF pair is
+    transformed once and only 2 nk of the nk^2 active pair factors are in memory:
+    O(nk naux n^2) for the factors and O(nk^2 n^4) for the result.
+
+    args:
+        mc : KLASCI object
+        mo_cas_kpts : (nk, nao, nact) active orbitals
+    Returns:
+        ppaa, paap : (nk, nk, nact, nact, nact, nact) complex arrays
+    """
+    mydf = mc._scf.with_df
+    kpts = np.asarray(mc._scf.kpts)
+    mo_cas_kpts = np.asarray(mo_cas_kpts, dtype=complex)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    if len(kpts) != nkpts or ncas < 1:
+        raise ValueError('Invalid k-point or active-space dimensions')
+    if mydf._cderi is None:
+        mydf.build()
+    if kconserv is None:
+        kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+    npair = ncas**2
+    ppaa = np.zeros((nkpts, nkpts, npair, npair), dtype=complex)
+    paap = np.zeros_like(ppaa)
+
+    # A transfer t holds the pairs (k, partner[t][k]) and is labelled by its
+    # pair (0, t). Together with any pair of the opposite transfer, for example
+    # (0, opposite[t]), these pairs conserve momentum.
+    opposite = [int(kconserv[0, transfer, 0]) for transfer in range(nkpts)]
+    partner = [kconserv[0, opposite[transfer]] for transfer in range(nkpts)]
+    groups = []
+    for transfer in range(nkpts):
+        if transfer <= opposite[transfer]:
+            groups.append(tuple(dict.fromkeys((transfer, opposite[transfer]))))
+    order = [(k, int(partner[t][k])) for group in groups for t in group
+             for k in range(nkpts)]
+    workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+    pairs = _joined_pair_factors(mydf, mo_cas_kpts, kpts, workspace_bytes, pairs=order)
+
+    def read_transfer(transfer):
+        factors, signs = [], []
+        for k in range(nkpts):
+            pair, factor, sign = next(pairs)
+            if pair != (k, partner[transfer][k]):
+                raise ValueError(f'No DF auxiliary factors for k-point pair {pair}')
+            factors.append(factor)
+            signs.append(sign)
+        if any(not np.array_equal(sign, signs[0]) for sign in signs):
+            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+        return np.stack(factors, axis=1).reshape(-1, nkpts * npair), signs[0]
+
+    k = np.arange(nkpts)
+    for group in groups:
+        left, sign = read_transfer(group[0])
+        right, right_sign = left, sign
+        if len(group) == 2:
+            right, right_sign = read_transfer(group[1])
+        if not np.array_equal(sign, right_sign):
+            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+        # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+        eri = left.T @ (sign[:, None] * right) / nkpts
+        left = right = None
+        eri = eri.reshape(nkpts, npair, nkpts, npair).transpose(0, 2, 1, 3)
+        bra, ket = partner[group[0]], partner[group[-1]]
+        ppaa[k, bra] = eri.sum(axis=1)
+        paap[:, ket] += eri
+        if len(group) == 2:
+            # The opposite transfer only exchanges the two electrons.
+            eri = eri.transpose(1, 0, 3, 2)
+            ppaa[k, ket] = eri.sum(axis=1)
+            paap[:, bra] += eri
+    shape = (nkpts, nkpts) + (ncas,) * 4
+    return ppaa.reshape(shape), paap.reshape(shape)
 
 
 def transform_eri_kpts_to_wannier(eri_kpts, mo_phase, kconserv):
