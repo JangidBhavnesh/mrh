@@ -675,39 +675,17 @@ def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
     return eri
 
 
-def build_cell_pair_eris(mc, mo_cas_kpts, kconserv=None):
-    """Active Bloch ERIs summed over one momentum, without the nk^3 blocks.
+def _iter_opposite_transfers(mc, mo_cas_kpts, kconserv):
+    """Read active DF factors by momentum transfer, together with the opposite one.
 
-        ppaa[k1,k2] = sum_k3 (a k1, b k2 | c k3, d k4)
-        paap[k1,k4] = sum_k2 (a k1, b k2 | c k3, d k4)
-
-    including the periodic 1/nk factor. Their Fourier transforms are the Wannier
-    ERIs (c a|f f) and (c f|f a) for any three cells c, a and f.
-
-    A momentum transfer and its opposite are read together, so every DF pair is
-    transformed once and only 2 nk of the nk^2 active pair factors are in memory:
-    O(nk naux n^2) for the factors and O(nk^2 n^4) for the result.
-
-    args:
-        mc : KLASCI object
-        mo_cas_kpts : (nk, nao, nact) active orbitals
-    Returns:
-        ppaa, paap : (nk, nk, nact, nact, nact, nact) complex arrays
+    Yields (partner, factors, sign) with two entries in partner and factors, for a
+    transfer and its opposite. factors[i] has shape (naux, nk, n*n) and holds the
+    pairs (k, partner[i][k]). Both entries are the same objects if the transfer is
+    its own opposite. Every pair is transformed once, and only 2 nk of the nk^2
+    pairs are in memory.
     """
     mydf = mc._scf.with_df
-    kpts = np.asarray(mc._scf.kpts)
-    mo_cas_kpts = np.asarray(mo_cas_kpts, dtype=complex)
     nkpts, _, ncas = mo_cas_kpts.shape
-    if len(kpts) != nkpts or ncas < 1:
-        raise ValueError('Invalid k-point or active-space dimensions')
-    if mydf._cderi is None:
-        mydf.build()
-    if kconserv is None:
-        kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
-    npair = ncas**2
-    ppaa = np.zeros((nkpts, nkpts, npair, npair), dtype=complex)
-    paap = np.zeros_like(ppaa)
-
     # A transfer t holds the pairs (k, partner[t][k]) and is labelled by its
     # pair (0, t). Together with any pair of the opposite transfer, for example
     # (0, opposite[t]), these pairs conserve momentum.
@@ -720,42 +698,131 @@ def build_cell_pair_eris(mc, mo_cas_kpts, kconserv=None):
     order = [(k, int(partner[t][k])) for group in groups for t in group
              for k in range(nkpts)]
     workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
-    pairs = _joined_pair_factors(mydf, mo_cas_kpts, kpts, workspace_bytes, pairs=order)
+    pairs = _joined_pair_factors(mydf, mo_cas_kpts, mc._scf.kpts, workspace_bytes,
+                                 pairs=order)
 
-    def read_transfer(transfer):
+    for group in groups:
         factors, signs = [], []
-        for k in range(nkpts):
-            pair, factor, sign = next(pairs)
-            if pair != (k, partner[transfer][k]):
-                raise ValueError(f'No DF auxiliary factors for k-point pair {pair}')
-            factors.append(factor)
-            signs.append(sign)
+        for transfer in group:
+            blocks = []
+            for k in range(nkpts):
+                pair, factor, sign = next(pairs)
+                if pair != (k, partner[transfer][k]):
+                    raise ValueError(f'No DF auxiliary factors for k-point pair {pair}')
+                blocks.append(factor)
+                signs.append(sign)
+            factors.append(np.stack(blocks, axis=1).reshape(-1, nkpts, ncas**2))
         if any(not np.array_equal(sign, signs[0]) for sign in signs):
             raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
-        return np.stack(factors, axis=1).reshape(-1, nkpts * npair), signs[0]
+        yield ([partner[group[0]], partner[group[-1]]], [factors[0], factors[-1]], signs[0])
 
+
+def _check_active_orbitals(mc, mo_cas_kpts, kconserv):
+    """Return complex active orbitals and kconserv; build the DF object if needed."""
+    mydf = mc._scf.with_df
+    mo_cas_kpts = np.asarray(mo_cas_kpts, dtype=complex)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    if len(mc._scf.kpts) != nkpts or ncas < 1:
+        raise ValueError('Invalid k-point or active-space dimensions')
+    if mydf._cderi is None:
+        mydf.build()
+    if kconserv is None:
+        kconserv = kpts_helper.get_kconserv(mydf.cell, mc._scf.kpts)
+    return mo_cas_kpts, kconserv
+
+
+def build_cell_pair_eris(mc, mo_cas_kpts, kconserv=None):
+    """Active Bloch ERIs summed over one momentum, without the nk^3 blocks.
+
+        ppaa[k1,k2] = sum_k3 (a k1, b k2 | c k3, d k4)
+        paap[k1,k4] = sum_k2 (a k1, b k2 | c k3, d k4)
+
+    including the periodic 1/nk factor. Their Fourier transforms are the Wannier
+    ERIs (c a|f f) and (c f|f a) for any three cells c, a and f.
+    Memory is O(nk naux n^2) for the DF factors and O(nk^2 n^4) for the result.
+
+    args:
+        mc : KLASCI object
+        mo_cas_kpts : (nk, nao, nact) active orbitals
+    Returns:
+        ppaa, paap : (nk, nk, nact, nact, nact, nact) complex arrays
+    """
+    mo_cas_kpts, kconserv = _check_active_orbitals(mc, mo_cas_kpts, kconserv)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    npair = ncas**2
+    ppaa = np.zeros((nkpts, nkpts, npair, npair), dtype=complex)
+    paap = np.zeros_like(ppaa)
     k = np.arange(nkpts)
-    for group in groups:
-        left, sign = read_transfer(group[0])
-        right, right_sign = left, sign
-        if len(group) == 2:
-            right, right_sign = read_transfer(group[1])
-        if not np.array_equal(sign, right_sign):
-            raise ValueError('Incompatible DF auxiliary rows/signs for a conserving transfer')
+    for (bra, ket), (left, right), sign in _iter_opposite_transfers(
+            mc, mo_cas_kpts, kconserv):
         # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
-        eri = left.T @ (sign[:, None] * right) / nkpts
-        left = right = None
+        eri = (left.reshape(-1, nkpts * npair).T
+               @ (sign[:, None] * right.reshape(-1, nkpts * npair)) / nkpts)
         eri = eri.reshape(nkpts, npair, nkpts, npair).transpose(0, 2, 1, 3)
-        bra, ket = partner[group[0]], partner[group[-1]]
         ppaa[k, bra] = eri.sum(axis=1)
         paap[:, ket] += eri
-        if len(group) == 2:
+        if left is not right:
             # The opposite transfer only exchanges the two electrons.
             eri = eri.transpose(1, 0, 3, 2)
             ppaa[k, ket] = eri.sum(axis=1)
             paap[:, bra] += eri
     shape = (nkpts, nkpts) + (ncas,) * 4
     return ppaa.reshape(shape), paap.reshape(shape)
+
+
+def build_ct_pair_eris(mc, mo_cas_kpts, phase, targets, moved, kconserv=None):
+    """Wannier ERIs between two charge-transfer pairs of cells.
+
+    For electron moves from cell 0 to p = targets[i], and from cell R to
+    p' = targets[j] moved by the lattice vector of R:
+
+        direct[i,j,R] = (p 0|R p'),   crossed[i,j,R] = (p p'|R 0)
+
+    These are the only blocks that change the electron number of all four cells.
+
+    args:
+        mc : KLASCI object
+        mo_cas_kpts : (nk, nao, n) active orbitals
+        phase : (nk, nk) Bloch-to-Wannier phase of k-point k and cell f
+        targets : list of m cell indices
+        moved : (nk, nk) integers, moved[R, f] is cell f moved by R
+    Returns:
+        direct, crossed : (m, m, nk, n, n, n, n) complex arrays
+    """
+    mo_cas_kpts, kconserv = _check_active_orbitals(mc, mo_cas_kpts, kconserv)
+    nkpts, _, ncas = mo_cas_kpts.shape
+    npair, ntarget = ncas**2, len(targets)
+    direct = np.zeros((ntarget, ntarget, nkpts, npair, npair), dtype=complex)
+    crossed = np.zeros_like(direct)
+
+    def to_cells(factor, partner, bra, ket):
+        """DF factors of Wannier orbitals on cells bra (row) and ket (column)."""
+        weights = phase[:, bra].conj() * phase[partner][:, ket]
+        return (weights.T @ factor.transpose(1, 0, 2).reshape(nkpts, -1)
+                ).reshape(-1, len(factor), npair)
+
+    cells = np.arange(nkpts)
+    for partners, factors, sign in _iter_opposite_transfers(mc, mo_cas_kpts, kconserv):
+        orders = ((0, 1),) if factors[0] is factors[1] else ((0, 1), (1, 0))
+        for first, second in orders:
+            left, right = factors[first], sign[:, None, None] * factors[second]
+            zeros = np.zeros(nkpts, dtype=int)
+            hole_hole = to_cells(right, partners[second], cells, zeros)
+            # Moving both orbitals by R gives a phase that depends on the transfer.
+            hole_particle = to_cells(right, partners[second],
+                                     np.zeros(ntarget, dtype=int), np.asarray(targets))
+            shift = phase[0].conj() * phase[partners[second][0]]
+            shift = shift / shift[0]
+            for i, p in enumerate(targets):
+                # Orbital p with all cells: cell 0 for direct, p' for crossed
+                particle = to_cells(left, partners[first], np.full(nkpts, p), cells)
+                for j, q in enumerate(targets):
+                    block = particle[0].T @ hole_particle[j]
+                    direct[i, j] += shift[:, None, None] * block
+                    crossed[i, j] += np.matmul(
+                        particle[moved[:, q]].transpose(0, 2, 1), hole_hole)
+    shape = (ntarget, ntarget, nkpts) + (ncas,) * 4
+    return direct.reshape(shape) / nkpts, crossed.reshape(shape) / nkpts
 
 
 def transform_eri_kpts_to_wannier(eri_kpts, mo_phase, kconserv):
