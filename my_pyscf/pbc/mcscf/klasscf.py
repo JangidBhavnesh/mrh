@@ -4048,18 +4048,21 @@ def kLASSCF(
         kpts=None, trans_sym=False, ref_cell=0):
     """Create a periodic LASSCF macro/micro optimizer.
 
-    Translation-adapted response equations are not implemented, so the public
-    optimizer requires ``trans_sym=False``.
+    trans_sym=True returns PBCLASSCFTransSymm, which shares one CI vector
+    between all cells. It is under development: methods that are not finished
+    raise NotImplementedError. ref_cell selects its reference cell.
     """
-    if trans_sym:
-        raise NotImplementedError(
-            "translation-adapted k-LASSCF optimization is not implemented"
-        )
     klas = kLASCI(
         kmf, ncas, nelecas, ncore=ncore, spin_mult=spin_mult,
         kmesh=kmesh, kpts=kpts, trans_sym=False,
-        ref_cell=ref_cell,
+        ref_cell=0 if trans_sym else ref_cell,
     )
+    if trans_sym:
+        # Imported here because klasscf_transsym imports this module.
+        from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
+        klas.__class__ = PBCLASSCFTransSymm
+        klas.set_ref_cell(ref_cell)
+        return klas.check_trans_symm()
     klas.__class__ = PBCLASSCFNoSymm
     return klas
 

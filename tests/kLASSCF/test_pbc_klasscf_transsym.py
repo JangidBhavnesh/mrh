@@ -6,7 +6,7 @@ import numpy as np
 
 from pyscf.pbc import gto, scf
 
-from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm
+from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm, kLASSCF
 from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
 
 # Author: Bhavnesh Jangid
@@ -14,6 +14,7 @@ from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
 # Test-1: The class validates the reference cell and starts from one root.
 # Test-2: Several roots, a charged cell, and unequal cells are rejected.
 # Test-3: Unfinished methods raise instead of using full-tensor parent code.
+# Test-4: kLASSCF selects the class from trans_sym.
 
 kmf = None
 kmesh = (2, 1, 1)
@@ -84,6 +85,17 @@ class KnownValues(unittest.TestCase):
                      "make_casdm2", "get_ugg", "get_grad", "get_hop"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
+
+    def test_factory(self):
+        las = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh, trans_sym=True, ref_cell=1)
+        self.assertIs(type(las), PBCLASSCFTransSymm)
+        self.assertEqual(las.ref_cell, 1)
+        with self.assertRaisesRegex(ValueError, "ref_cell"):
+            kLASSCF(kmf, 2, (1, 1), kmesh=kmesh, trans_sym=True, ref_cell=2)
+
+        old = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh)
+        self.assertIs(type(old), PBCLASSCFNoSymm)
+        self.assertIsNone(old.ref_cell)
 
 
 if __name__ == "__main__":
