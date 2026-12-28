@@ -4,7 +4,7 @@
 **Scope:** one root, one fragment per cell, same CI vector in every cell. The current class stays unchanged as the reference.
 **After every step:** run `examples/pbc/54a`, `54b` and `54c`, tick the step here, then commit.
 
-1. [ ] **Class skeleton** (new file `klasscf_transsym.py`)
+1. [x] **Class skeleton** (new file `klasscf_transsym.py`)
    - Add `PBCLASSCFTransSymm(PBCLASSCFNoSymm)`; `kLASSCF(trans_sym=True)` returns it.
    - Reject several roots, charged cells and unequal cells with clear errors.
    - Methods not written yet raise `NotImplementedError`, never fall back to the full-tensor code.
