@@ -13,8 +13,10 @@ from pyscf.pbc.lib import kpts_helper
 from mrh.my_pyscf.pbc.mcscf.klasscf import (
     PBCLASSCFNoSymm, _fixed_ci_energies, kLASSCF,
 )
-from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
-from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
+from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm, fragment_cumulant
+from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
+    SummedERIs, build_fragment_eris, build_summed_paaa,
+)
 
 # Author: Bhavnesh Jangid
 
@@ -31,6 +33,14 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-9: The CI gradient equals the full-tensor gradient in every cell.
 # Test-10: The orbital gradient and packed gradient equal the full-tensor ones,
 #          with and without core orbitals.
+# Test-11: The momentum-summed integrals and their orbital derivative equal
+#          brute-force sums, also for DF rows with negative sign.
+# Test-12: The one-cell transition densities equal finite differences and the
+#          full-tensor ones; the full transition cumulant is zero between cells.
+# Test-13: The orbital change of the one-cell integrals equals the full one.
+# Test-14: The Hessian-vector product equals the full-tensor one, with and
+#          without core orbitals, for all sectors and mixed directions.
+# Test-15: Gradient and Hessian equal finite differences of the energy.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -121,7 +131,7 @@ class KnownValues(unittest.TestCase):
     def test_unfinished_methods_raise(self):
         las = make_las()
         for name in ("kernel", "get_h2cas", "h1e_for_las",
-                     "make_casdm2", "get_hop"):
+                     "make_casdm2"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
 
@@ -145,9 +155,9 @@ class KnownValues(unittest.TestCase):
             s = slice(2 * cell, 2 * cell + 2)
             np.testing.assert_allclose(h2, full[s, s, s, s], atol=1e-11)
 
-    def test_fragment_integrals_negative_factors(self):
+    def _negative_model(self, nao):
         """Low-dimensional DF has rows with negative sign; use a model of it."""
-        cell, kpts, nao, naux = kmf.cell, kmf.kpts, 2, 5
+        cell, kpts, naux = kmf.cell, kmf.kpts, 5
         rng = np.random.default_rng(2)
         x = rng.standard_normal((2, 3, 3, naux, nao, nao))
         factors = x[0] + 1j * x[1]
@@ -166,12 +176,18 @@ class KnownValues(unittest.TestCase):
         df.cell = cell
         mc = SimpleNamespace(_scf=SimpleNamespace(with_df=df, kpts=kpts),
                              max_memory=4000)
-        mo = np.asarray([np.eye(nao)] * 3, dtype=complex)
         sign = np.array([1, 1, 1, -1, -1])
         kconserv = kpts_helper.get_kconserv(cell, kpts)
-        ref = sum(np.einsum("Lpq,Lrs,L->pqrs", factors[a, b],
-                            factors[c, kconserv[a, b, c]], sign)
-                  for a, b, c in np.ndindex(3, 3, 3)) / 27
+        eris = np.asarray([
+            np.einsum("Lpq,Lrs,L->pqrs", factors[a, b],
+                      factors[c, kconserv[a, b, c]], sign)
+            for a, b, c in np.ndindex(3, 3, 3)]).reshape((3,) * 3 + (nao,) * 4)
+        return mc, eris, kconserv
+
+    def test_fragment_integrals_negative_factors(self):
+        mc, eris, _ = self._negative_model(2)
+        mo = np.asarray([np.eye(2)] * 3, dtype=complex)
+        ref = eris.sum(axis=(0, 1, 2)) / 27
         np.testing.assert_allclose(build_fragment_eris(mc, mo), ref, atol=1e-12)
 
     def test_fixed_ci_energy(self):
@@ -263,6 +279,126 @@ class KnownValues(unittest.TestCase):
                 g_new = new.get_grad(mo_coeff=mo, ci=ci)
                 self.assertAlmostEqual(
                     np.linalg.norm(g_new), np.linalg.norm(g_old), 9)
+
+    def test_summed_integrals(self):
+        nmo, ncore, ncas = 4, 1, 2
+        mc, eris, kconserv = self._negative_model(nmo)
+        mo = np.asarray([np.eye(nmo)] * 3, dtype=complex)
+        summed = SummedERIs(mc, mo, ncore, ncas)
+        a = slice(ncore, ncore + ncas)
+        np.testing.assert_allclose(
+            summed.paaa, eris[..., :, a, a, a].sum(axis=(1, 2)) / 3, atol=1e-12)
+        np.testing.assert_allclose(
+            summed.paaa, build_summed_paaa(mc, mo, ncore, ncas), atol=1e-12)
+
+        rng = np.random.default_rng(7)
+        x = rng.standard_normal((2, 3, nmo, nmo))
+        kappa = x[0] + 1j * x[1]  # need not be anti-Hermitian here
+        ref = np.zeros((3, nmo, nmo, nmo, nmo), dtype=complex)
+        for k1, k2, k3 in np.ndindex(3, 3, 3):
+            eri, k4 = eris[k1, k2, k3], kconserv[k1, k2, k3]
+            ref[k1] += np.einsum("xp,xbcd->pbcd", kappa[k1].conj(), eri)
+            ref[k1] += np.einsum("xb,pxcd->pbcd", kappa[k2], eri)
+            ref[k1] += np.einsum("xc,pbxd->pbcd", kappa[k3].conj(), eri)
+            ref[k1] += np.einsum("xd,pbcx->pbcd", kappa[k4], eri)
+        np.testing.assert_allclose(
+            summed.paaa_derivative(kappa), ref[:, :, a, a, a] / 3, atol=1e-12)
+
+    def test_transition_densities(self):
+        rng = np.random.default_rng(8)
+        mo, ci, ci1 = random_mos(kmf), random_ci(2, rng), random_ci(2, rng)
+        c0, c1 = ci[0][0], ci1[0][0]
+        las = make_las(ref_cell=1)
+        tdm1s, tcm2 = las.make_ref_tdm1s_cm2(c0, c1)
+
+        c1_perp, step = c1 - np.vdot(c0, c1) * c0, 1e-4
+
+        def densities(t):
+            c = c0 + t * c1_perp
+            casdm1s, casdm2 = las.make_ref_casdm12([[c / np.linalg.norm(c)]] * 3)
+            return casdm1s, fragment_cumulant(casdm1s, casdm2)
+
+        for value, plus, minus in zip((tdm1s, tcm2), densities(step), densities(-step)):
+            self.assertGreater(np.linalg.norm(value), 1e-2)
+            np.testing.assert_allclose(value, (plus - minus) / (2 * step), atol=1e-7)
+
+        hop = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh).get_hop(mo_coeff=mo, ci=ci)
+        full_tdm1s, full_tcm2 = hop.make_tdm1s2c_sub(ci1)
+        expected1, expected2 = np.zeros_like(full_tdm1s[0]), np.zeros_like(full_tcm2)
+        for i in range(0, 6, 2):
+            s = slice(i, i + 2)
+            expected1[:, s, s], expected2[s, s, s, s] = tdm1s, tcm2
+        np.testing.assert_allclose(full_tdm1s[0], expected1, atol=1e-12)
+        np.testing.assert_allclose(full_tcm2, expected2, atol=1e-12)
+
+    def test_fragment_integral_response(self):
+        rng = np.random.default_rng(9)
+        mo, ci = random_mos(kmf), random_ci(1, rng)
+        args, kwargs = (kmf, 1, (1, 0)), dict(kmesh=kmesh, ncore=1)
+        old = kLASSCF(*args, **kwargs).get_hop(mo_coeff=mo, ci=ci)
+        new = kLASSCF(*args, trans_sym=True, **kwargs).get_hop(mo_coeff=mo, ci=ci)
+        x = rng.standard_normal(new.ugg.nvar_orb).astype(complex)
+        kappa = new.ugg.unpack_orb(x)
+        full = old._orbital_hamiltonian_response(kappa)[1]
+        h2 = new._to_h2frag(new.eris.paaa_derivative(kappa))
+        self.assertGreater(np.linalg.norm(h2), 1e-3)
+        for i in range(3):
+            np.testing.assert_allclose(h2[0, 0, 0, 0], full[i, i, i, i], atol=1e-10)
+
+    def _hessian_cases(self):
+        rng = np.random.default_rng(10)
+        for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+            yield ((kmf, ncas, nelecas), dict(kmesh=kmesh, ncore=ncore),
+                   random_mos(kmf), random_ci(ncas, rng), rng)
+
+    def test_hessian(self):
+        for args, kwargs, mo, ci, rng in self._hessian_cases():
+            old = kLASSCF(*args, **kwargs).get_hop(mo_coeff=mo, ci=ci)
+            new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs).get_hop(
+                mo_coeff=mo, ci=ci)
+            old.level_shift = new.level_shift = 0.1
+            next_, norb = new.ugg.nvar_orb_external, new.ugg.nvar_orb
+            for name, sector in (("ext", slice(0, next_)), ("AA", slice(next_, norb)),
+                                 ("CI", slice(norb, None)), ("mixed", slice(None))):
+                with self.subTest(ncore=kwargs["ncore"], sector=name):
+                    x = np.zeros(new.ugg.nvar_tot, dtype=complex)
+                    size = x[sector].size
+                    if size == 0:
+                        continue  # two active orbitals and nothing else
+                    r = rng.standard_normal((2, size))
+                    x[sector] = r[0] + 1j * r[1]
+                    x[next_:norb] = x[next_:norb].real
+                    kappa, c1 = new.ugg.unpack(x)
+                    y_new = new.ugg.unpack(new._matvec(x))
+                    y_old = old.ugg.unpack(old._matvec(old.ugg.pack(kappa, c1)))
+                    np.testing.assert_allclose(y_new[0], y_old[0], atol=1e-9)
+                    for (a,), (b,) in zip(y_new[1], y_old[1]):
+                        np.testing.assert_allclose(a, b, atol=1e-9)
+            np.testing.assert_allclose(
+                new.get_grad(), new.las.get_grad(mo_coeff=mo, ci=ci), atol=1e-10)
+
+    def test_hessian_finite_difference(self):
+        """<x|H|x> is the second derivative of the energy of all cells."""
+        step = 1e-2
+        for args, kwargs, mo, ci, rng in self._hessian_cases():
+            with self.subTest(ncore=kwargs["ncore"]):
+                las = kLASSCF(*args, trans_sym=True, **kwargs)
+                hop = las.get_hop(mo_coeff=mo, ci=ci)
+                x = rng.standard_normal(hop.ugg.nvar_tot).astype(complex)
+                kappa, c1 = hop.ugg.unpack(x)
+                c1 = [[c - np.vdot(c0, c) * c0] for (c,), (c0,) in zip(c1, ci)]
+                x = hop.ugg.pack(kappa, c1)
+                x /= np.linalg.norm(x)
+
+                def energy(t):
+                    return 3 * las.fixed_ci_energy(*hop.update_mo_ci(t * x))
+
+                e = [energy(n * step) for n in (-2, -1, 0, 1, 2)]
+                gradient = (e[0] - 8 * e[1] + 8 * e[3] - e[4]) / (12 * step)
+                second = (-e[0] + 16 * e[1] - 30 * e[2] + 16 * e[3] - e[4]) / (
+                    12 * step**2)
+                self.assertAlmostEqual(np.vdot(hop.get_grad(), x).real, gradient, 6)
+                self.assertAlmostEqual(np.vdot(x, hop._matvec(x)).real, second, 5)
 
 
 if __name__ == "__main__":
