@@ -6,13 +6,14 @@ debug/pbc/klasscf_transsym_plan.md for the implementation steps.
 """
 
 import numpy as np
+from scipy.sparse.linalg import LinearOperator
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
 from mrh.my_pyscf.pbc.mcscf.klasscf import (
-    KLASSCF_UnitaryGroupGenerators, PBCLASSCFNoSymm,
+    KLASSCF_HessianOperator, KLASSCF_UnitaryGroupGenerators, PBCLASSCFNoSymm,
 )
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
-    build_fragment_eris, build_summed_paaa,
+    SummedERIs, build_fragment_eris, build_summed_paaa,
 )
 from mrh.my_pyscf.pbc.util.checks import _check_shape
 
@@ -165,6 +166,124 @@ class KLASSCFTransSymm_UnitaryGroupGenerators(KLASSCF_UnitaryGroupGenerators):
         return [[c] for _ in range(self.nfrags)]
 
 
+class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
+    """Hessian-vector products from one-cell densities and momentum sums.
+
+    Along C(k) -> C(k) exp(t K(k)), c -> c + t c1, with K = kappa/2, the
+    gradient G = F - F^+ changes by F' - F'^+, where F' is linear in
+
+        h_s'   K^+ h_s + h_s K + veff[D']   (D' from both K and c1)
+        P'     change of paaa, see SummedERIs.paaa_derivative
+        T, L'  changes of the one-cell 1-RDM and cumulant from c1
+
+    and the Hessian of the exponential parameterization also needs the
+    commutator -[G, K]/2. The same formula holds for core, active and virtual
+    rotations, so the active-active block needs no (nk*ncas)**4 matrices. The
+    CI part is 2[(H - E) c1 + H' c0] projected against c0, where H' is the
+    change of the one-cell Hamiltonian. Each product needs one JK build.
+    """
+
+    def __init__(self, klas, ugg, mo_coeff=None, ci=None, veff_kpts=None, eris=None):
+        self.las, self.ugg = klas, ugg
+        self.mo_coeff = np.asarray(
+            klas.mo_coeff if mo_coeff is None else mo_coeff, dtype=complex)
+        LinearOperator.__init__(
+            self, dtype=np.dtype(complex), shape=(ugg.nvar_tot, ugg.nvar_tot))
+        self.ci = klas.ci if ci is None else ci
+        self.level_shift = klas.ah_level_shift
+        self.ncore, self.ncas = klas.ncore, klas.ncas
+        self.nocc = self.ncore + self.ncas
+        self.nkpts, self.nao, self.nmo = self.mo_coeff.shape
+        self.active = slice(self.ncore, self.nocc)
+
+        self.c0 = klas.get_ref_ci(self.ci)
+        self.casdm1s, casdm2 = klas.make_ref_casdm12([[self.c0]] * klas.nfrags)
+        self.cascm2 = fragment_cumulant(self.casdm1s, casdm2)
+        if veff_kpts is None:
+            veff_kpts = klas.get_veff(klas.cell, dm_kpts=klas.make_dm1s_kpts(
+                self.mo_coeff, self.casdm1s))
+        self.h1s = self._to_mo(klas.get_hcore() + veff_kpts)
+        self.eris = SummedERIs(
+            klas, self.mo_coeff, self.ncore, self.ncas) if eris is None else eris
+        self.fock1 = generalized_fock(
+            self.h1s, self.eris.paaa, self.casdm1s, self.cascm2, self.ncore)
+        self.gorb = self.fock1 - self.fock1.conj().transpose(0, 2, 1)
+
+        self.h2frag = self._to_h2frag(self.eris.paaa)
+        self.h1frag = klas.get_h1frag(
+            self.mo_coeff, self.casdm1s, veff_kpts, self.h2frag)
+        hc = klas.contract_h_frag(self.h1frag, self.h2frag, self.c0)
+        self.e0 = np.vdot(self.c0, hc).real
+        self.hci0 = hc - self.e0 * self.c0
+
+    def _to_mo(self, matrix_ao):
+        return self.mo_coeff.conj().transpose(0, 2, 1) @ matrix_ao @ self.mo_coeff
+
+    def _to_h2frag(self, paaa):
+        # Completing the momentum sum gives the one-cell integrals.
+        return paaa[:, self.active].sum(axis=0) / self.nkpts**2
+
+    def get_grad(self):
+        """Packed gradient, as from klas.get_grad."""
+        gci = [[2.0 * self.hci0]] * self.las.nfrags
+        return self.ugg.pack_gradient(self.gorb, gci)
+
+    def _response_dm1s(self, kappa, tdm1s):
+        """First-order density in Bloch MOs, (2, nkpts, nmo, nmo)."""
+        dm1s = np.zeros((2, self.nmo, self.nmo), dtype=complex)
+        dm1s[:, range(self.ncore), range(self.ncore)] = 1.0
+        dm1s[:, self.active, self.active] = self.casdm1s.transpose(0, 2, 1)
+        response = kappa[None] @ dm1s[:, None] - dm1s[:, None] @ kappa[None]
+        response[:, :, self.active, self.active] += tdm1s.transpose(0, 2, 1)[:, None]
+        return response
+
+    def _matvec(self, x):
+        kappa, ci1 = self.ugg.unpack(x)
+        kappa = kappa / 2.0
+        c0, c1 = self.c0, ci1[self.las.ref_cell][0]
+        paaa, h1s = self.eris.paaa, self.h1s
+        tdm1s, tcm2 = self.las.make_ref_tdm1s_cm2(c0, c1)
+
+        dm1s_ao = (self.mo_coeff @ self._response_dm1s(kappa, tdm1s)
+                   @ self.mo_coeff.conj().transpose(0, 2, 1))
+        veff_prime = self._to_mo(self.las.get_veff(
+            self.las.cell, dm_kpts=dm1s_ao, hermi=1))
+        h1s_prime = veff_prime + h1s @ kappa - kappa @ h1s
+        if np.any(kappa):
+            paaa_prime = self.eris.paaa_derivative(kappa)
+        else:
+            paaa_prime = np.zeros_like(paaa)
+
+        fock_prime = generalized_fock(
+            h1s_prime, paaa_prime, self.casdm1s, self.cascm2, self.ncore)
+        fock_prime += generalized_fock(
+            h1s, paaa, tdm1s, tcm2, self.ncore, include_core=False)
+        gorb = fock_prime - fock_prime.conj().transpose(0, 2, 1)
+        gorb -= (self.gorb @ kappa - kappa @ self.gorb) / 2.0
+        gorb += self.level_shift * kappa
+
+        # The cell's own active electrons are not part of its mean field.
+        h2_prime = self._to_h2frag(paaa_prime)
+        h1_prime = h1s_prime[:, :, self.active, self.active].mean(axis=1)
+        h1_prime = (h1_prime - fragment_potential(tdm1s, self.h2frag)
+                    - fragment_potential(self.casdm1s, h2_prime))
+        hc = self.las.contract_h_frag(h1_prime, h2_prime, c0)
+        gci = hc - np.vdot(c0, hc) * c0
+        gci += self.las.contract_h_frag(self.h1frag, self.h2frag, c1) - self.e0 * c1
+        gci -= np.vdot(self.hci0, c1) * c0 + np.vdot(c0, c1) * self.hci0
+        gci = 2.0 * gci + self.level_shift * c1
+        return self.ugg.pack(gorb, [[gci]] * self.las.nfrags)
+
+    _rmatvec = _matvec
+
+
+# Inherited versions of these need full active-space tensors.
+for _name in ("_get_Hdiag", "_get_Horb_diag", "_get_Hci_diag", "update_mo_ci_eri",
+              "make_tdm1s2c_sub", "get_h1eff_response"):
+    setattr(KLASSCFTransSymm_HessianOperator, _name, _not_implemented(_name))
+del _name
+
+
 class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
     """Periodic LASSCF object with one CI vector shared by all cells.
 
@@ -175,6 +294,7 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
     trans_sym = True
     ref_cell = 0
     _ugg = KLASSCFTransSymm_UnitaryGroupGenerators
+    _hop = KLASSCFTransSymm_HessianOperator
 
     set_ref_cell = PBCLASCITransSymm.set_ref_cell
     _sanity_check_active_space_consistency = (
@@ -434,7 +554,6 @@ for _name in (
         "states_make_casdm2", "state_make_casdm2", "make_casdm2",
         "make_casdm2s", "make_casdm3", "make_casdm3s",
         # Derivatives and optimization
-        "get_hop",
         "kernel", "lassi"):
     setattr(PBCLASSCFTransSymm, _name, _not_implemented(_name))
 del _name
