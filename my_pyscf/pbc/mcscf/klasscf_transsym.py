@@ -11,7 +11,9 @@ from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
 from mrh.my_pyscf.pbc.mcscf.klasscf import (
     KLASSCF_UnitaryGroupGenerators, PBCLASSCFNoSymm,
 )
-from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
+from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
+    build_fragment_eris, build_summed_paaa,
+)
 from mrh.my_pyscf.pbc.util.checks import _check_shape
 
 # Author: Bhavnesh Jangid
@@ -275,6 +277,70 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
         gradient.setflags(write=False)
         return [[gradient] for _ in range(self.nfrags)]
 
+    def get_grad_orb(self, mo_coeff=None, ci=None, veff_kpts=None, paaa=None,
+                     hermi=-1):
+        """Orbital gradient (hermi=-1), F (0) or its Hermitian part (1).
+
+        F(k) = sum_s h_s(k) D_s + sum_(k2,k3) (pa|aa) * cumulant / nk
+
+        h_s is hcore + veff of the total density. The cumulant is the same for
+        all momenta, so the integrals are needed only summed over k2 and k3
+        (paaa, from build_summed_paaa). As in the parent class the result is
+        not divided by the number of k-points.
+        """
+        if hermi not in (-1, 0, 1):
+            raise ValueError("kwarg 'hermi' must be -1, 0, or +1")
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        mo_coeff = np.asarray(mo_coeff)
+        nkpts, _, nmo = mo_coeff.shape
+        core, active = slice(self.ncore), slice(self.ncore, self.ncore + self.ncas)
+        casdm1s, casdm2 = self.make_ref_casdm12(ci)
+        if veff_kpts is None:
+            veff_kpts = self.get_veff(
+                self.cell, dm_kpts=self.make_dm1s_kpts(mo_coeff, casdm1s))
+        if paaa is None:
+            paaa = build_summed_paaa(self, mo_coeff, self.ncore, self.ncas)
+
+        mo_h = mo_coeff.conj().transpose(0, 2, 1)
+        h1s = mo_h @ (self.get_hcore() + veff_kpts) @ mo_coeff
+        fock = np.zeros((nkpts, nmo, nmo), dtype=complex)
+        fock[:, :, core] = h1s[:, :, :, core].sum(axis=0)
+        # casdm1s is <p^+ q>; F = h D uses the density <q^+ p>.
+        fock[:, :, active] = np.einsum("skpq,srq->kpr", h1s[:, :, :, active], casdm1s)
+        fock[:, :, active] += np.tensordot(
+            paaa, fragment_cumulant(casdm1s, casdm2),
+            axes=((2, 3, 4), (1, 2, 3))) / nkpts
+
+        fock_h = fock.conj().transpose(0, 2, 1)
+        if hermi == -1:
+            return fock - fock_h
+        return fock if hermi == 0 else 0.5 * (fock + fock_h)
+
+    def get_grad(self, mo_coeff=None, ci=None, ugg=None, veff_kpts=None,
+                 paaa=None, h2frag=None):
+        """Packed gradient of the energy of all cells, orbitals before CI."""
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        mo_coeff = np.asarray(mo_coeff)
+        if ci is None:
+            ci = self.ci
+        if ugg is None:
+            ugg = self.get_ugg(mo_coeff=mo_coeff, ci=ci)
+        if veff_kpts is None:
+            casdm1s = self.states_make_casdm1s_sub(ci=[[self.get_ref_ci(ci)]])[0][0]
+            veff_kpts = self.get_veff(
+                self.cell, dm_kpts=self.make_dm1s_kpts(mo_coeff, casdm1s))
+        if paaa is None:
+            paaa = build_summed_paaa(self, mo_coeff, self.ncore, self.ncas)
+        if h2frag is None:
+            # Completing the sum over momenta gives the one-cell integrals.
+            active = slice(self.ncore, self.ncore + self.ncas)
+            h2frag = paaa[:, active].sum(axis=0) / self.nkpts**2
+        gorb = self.get_grad_orb(mo_coeff, ci, veff_kpts=veff_kpts, paaa=paaa)
+        gci = self.get_grad_ci(mo_coeff, ci, veff_kpts=veff_kpts, h2frag=h2frag)
+        return ugg.pack_gradient(gorb, gci)
+
     def fixed_ci_energy(self, mo_coeff=None, ci=None, h2frag=None):
         """Energy per cell at fixed orbitals and CI.
 
@@ -320,7 +386,7 @@ for _name in (
         "states_make_casdm2", "state_make_casdm2", "make_casdm2",
         "make_casdm2s", "make_casdm3", "make_casdm3s",
         # Derivatives and optimization
-        "get_grad", "get_grad_orb", "get_hop",
+        "get_hop",
         "kernel", "lassi"):
     setattr(PBCLASSCFTransSymm, _name, _not_implemented(_name))
 del _name

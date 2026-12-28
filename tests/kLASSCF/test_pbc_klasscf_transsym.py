@@ -29,6 +29,8 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-8: The packed variables span the same rotations as the full class, and
 #         give the same dot products when all cells have equal CI.
 # Test-9: The CI gradient equals the full-tensor gradient in every cell.
+# Test-10: The orbital gradient and packed gradient equal the full-tensor ones,
+#          with and without core orbitals.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -119,7 +121,7 @@ class KnownValues(unittest.TestCase):
     def test_unfinished_methods_raise(self):
         las = make_las()
         for name in ("kernel", "get_h2cas", "h1e_for_las",
-                     "make_casdm2", "get_grad", "get_hop"):
+                     "make_casdm2", "get_hop"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
 
@@ -241,6 +243,26 @@ class KnownValues(unittest.TestCase):
         self.assertGreater(np.linalg.norm(ref[0][0]), 1e-2)
         for (g,), (r,) in zip(grad, ref):
             np.testing.assert_allclose(g, r, atol=1e-10)
+
+    def test_gradient(self):
+        rng = np.random.default_rng(6)
+        mo = random_mos(kmf)
+        for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+            args, kwargs = (kmf, ncas, nelecas), dict(kmesh=kmesh, ncore=ncore)
+            old = kLASSCF(*args, **kwargs)
+            new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs)
+            ci = random_ci(ncas, rng)
+            for hermi in (-1, 0, 1):
+                with self.subTest(ncore=ncore, hermi=hermi):
+                    ref = old.get_grad_orb(mo_coeff=mo, ci=ci, hermi=hermi)
+                    self.assertGreater(np.linalg.norm(ref), 1e-2)
+                    np.testing.assert_allclose(
+                        new.get_grad_orb(mo, ci, hermi=hermi), ref, atol=1e-9)
+            with self.subTest(ncore=ncore, packed=True):
+                g_old = old.get_grad(mo_coeff=mo, ci=ci)
+                g_new = new.get_grad(mo_coeff=mo, ci=ci)
+                self.assertAlmostEqual(
+                    np.linalg.norm(g_new), np.linalg.norm(g_old), 9)
 
 
 if __name__ == "__main__":
