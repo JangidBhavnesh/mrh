@@ -36,12 +36,17 @@ What is not supported
       more than a scalar phase. These are rejected.
 """
 
+from itertools import product
+
 import numpy as np
 
 from pyscf import lib
 from pyscf.pbc.lib import kpts_helper
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm
+from mrh.my_pyscf.pbc.mcscf.klassi import (
+    KLASSI, _ProductTransition, _build_translated_matrices, make_charged_states,
+)
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_cell_pair_eris
 from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 from mrh.my_pyscf.pbc.util.transym import TranslationSymm
@@ -241,3 +246,132 @@ for _name in ('get_h2eff', 'ao2mo', '_get_h2eff_df', 'get_h2eff_slice',
     setattr(PBCLASCIChargedCellPair, _name,
             _not_implemented(_name, 'it needs full active-space tensors'))
 del _name
+
+
+class CellPairTransition(_ProductTransition):
+    """Matrix elements in which most cells are spectators.
+
+    The overlaps of the spectator cells are numbers. They are multiplied
+    directly, so einsum only sees the cells the operators act on.
+    """
+
+    def contract(self, integrals, operators):
+        sign = self.fermion_sign(operators)
+        if not sign:
+            return 0j
+        factor = complex(sign)
+        args = [integrals, list(range(integrals.ndim))]
+        active = {frag for frag, *_ in operators}
+        for frag in range(len(self.norb)):
+            local = [(spin, create) for f, spin, create, _ in operators if f == frag]
+            tensor = self.local_tensor(frag, local)
+            if frag in active:
+                args.extend((tensor, [label for f, _, _, label in operators if f == frag]))
+            else:
+                factor *= tensor.item()
+        return factor * np.einsum(*args, [], optimize=True).item()
+
+    def one_electron(self, h1, c, a):
+        """Sum over spins of h1[p,q] <p^+ q> with p on cell c and q on cell a."""
+        return sum(self.contract(h1, [(c, spin, True, 0), (a, spin, False, 1)])
+                   for spin in range(2))
+
+    def two_electron(self, eri, p, q, r, s):
+        """Sum over spins of (p q|r s) <p^+ r^+ s q> for orbitals on given cells."""
+        return sum(self.contract(eri, [(p, sigma, True, 0), (r, tau, True, 2),
+                                       (s, tau, False, 3), (q, sigma, False, 1)])
+                   for sigma, tau in product(range(2), repeat=2))
+
+
+def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0):
+    """Return a function giving (H, S) between two charged product states.
+
+    Arguments are as in klassi.build_hamiltonian, with CellPairERIs for h2.
+    States may differ in electron count on two cells at most, by one electron.
+    """
+    nkpts, ncas = eris.nkpts, eris.ncas
+    ncas_sub = np.full(nkpts, ncas)
+    nelec_frs = np.asarray(nelec_frs)
+    ci = [[np.asarray(c, dtype=complex) for c in row] for row in ci]
+    h1 = np.asarray(h1).reshape(nkpts, ncas, nkpts, ncas)
+
+    def matrix_element(bra, ket):
+        transition = CellPairTransition(
+            [row[bra] for row in ci], [row[ket] for row in ci], ncas_sub,
+            nelec_frs[:, bra], nelec_frs[:, ket])
+        change = nelec_frs[:, bra].sum(axis=1) - nelec_frs[:, ket].sum(axis=1)
+        overlap = transition.contract(np.asarray(1.), [])
+        value = ecore * overlap
+        if not np.any(change):
+            # The factor 1/2 cancels against the exchange of both electrons,
+            # except when all four orbitals are on one cell.
+            for g in range(nkpts):
+                coulomb, exchange = eris.coulomb(g, g), eris.exchange(g, g)
+                value += transition.one_electron(h1[g, :, g], g, g)
+                value += .5 * transition.two_electron(coulomb[g], g, g, g, g)
+                for f in range(g):
+                    value += transition.two_electron(coulomb[f], g, g, f, f)
+                    value += transition.two_electron(exchange[f], g, f, f, g)
+            return value, overlap
+        if sorted(change[change != 0]) != [-1, 1]:
+            raise ValueError("states must differ by moving one electron between two cells")
+        # The bra has one more electron on cell c and one less on cell a.
+        c, a = int(np.argmax(change)), int(np.argmin(change))
+        coulomb, exchange = eris.coulomb(c, a), eris.exchange(c, a)
+        value += transition.one_electron(h1[c, :, a], c, a)
+        for f in range(nkpts):
+            value += transition.two_electron(coulomb[f], c, a, f, f)
+            # For f = c or a this is the Coulomb term with electrons exchanged.
+            if f != c and f != a:
+                value += transition.two_electron(exchange[f], c, f, f, a)
+        return value, overlap
+
+    return matrix_element
+
+
+class KLASSITransSymm(KLASSI):
+    """Charged k-LASSI without the full active-space two-electron integrals.
+
+    Same arguments and results as KLASSI(las, ..., trans_symm=True). las may
+    also be a kLASSCF(trans_sym=True) object. See the note at the top of this
+    module for what is and is not supported.
+
+    One charged product is optimized and translated to all cells. The first row
+    of H and S is built from CellPairERIs and gives all other rows by
+    translation. verbose >= DEBUG computes every element independently.
+    """
+
+    def __init__(self, las, charge=1, charged_spin=None, charged_spin_mult=None, *,
+                 trans_symm=True):
+        super().__init__(las, charge, charged_spin, charged_spin_mult, trans_symm=trans_symm)
+        if not self.trans_symm:
+            raise ValueError("KLASSITransSymm requires trans_symm=True; use KLASSI otherwise")
+
+    def _solve_charged_states(self):
+        def factory(*args, trans_symm, **kwargs):
+            return PBCLASCIChargedCellPair(*args, **kwargs)
+
+        return make_charged_states(
+            self._las, self.charge, mo_coeff=self.mo_coeff,
+            charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
+            trans_symm=True, factory=factory)
+
+    def _build_hamiltonian(self):
+        # The charged k-LASCI has already built the integrals of these orbitals.
+        state, = self.charged_states
+        h1, ecore = state.h1e_for_cas(mo_coeff=self.mo_coeff)
+        element = cell_pair_matrix_element(
+            h1, state.get_h2cas(self.mo_coeff), self.ci, self.nelec_frs, ecore)
+        state.eris = None
+        return _build_translated_matrices(
+            element, self._las.kmesh, self.nelec_frs.shape[1],
+            self.verbose >= lib.logger.DEBUG)
+
+
+for _name in ('make_rdm2', 'make_rdm2s', 'make_rdm12', 'make_rdm12s',
+              'make_casdm2', 'make_casdm2s', 'make_casdm12', 'make_casdm12s'):
+    setattr(KLASSITransSymm, _name, _not_implemented(
+        _name, 'the active 2-RDM has the size of the full integrals; use KLASSI'))
+del _name
+
+kLASSITransSymm = KLASSITransSymm

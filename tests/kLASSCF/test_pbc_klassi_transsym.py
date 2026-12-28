@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import io
 import unittest
 from itertools import product
 from unittest.mock import Mock, patch
@@ -11,11 +12,12 @@ from pyscf.fci import cistring
 from pyscf.pbc import gto, scf
 from pyscf.pbc.lib import kpts_helper
 
-from mrh.my_pyscf.pbc import mcscf
-from mrh.my_pyscf.pbc.mcscf import avas, mc_ao2mo_opt
+from mrh.my_pyscf.pbc import mcpdft, mcscf
+from mrh.my_pyscf.pbc.mcscf import avas, klassi, mc_ao2mo_opt
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm
 from mrh.my_pyscf.pbc.mcscf.klassi_transsym import (
     CellPairERIs, CellPairProductStateFCISolver, PBCLASCIChargedCellPair,
+    cell_pair_matrix_element,
 )
 from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 
@@ -29,6 +31,15 @@ from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 #         and the CI gradient of the product-state solver equal the full ones.
 # Test-4: Charged k-LASCI gives the energy and translated states of the full
 #         class without calling its integral code, also with core orbitals.
+# Test-5: Every matrix element between random complex products equals the full
+#         one, with different spectator CI vectors in bra and ket.
+# Test-6: KLASSITransSymm gives H, S, energies, spins, 1-RDMs and momentum blocks
+#         of KLASSI, for holes and electrons, in 1D and 2D and with core
+#         orbitals, without calling the full integral code.
+# Test-7: It also agrees with charged states solved independently in every cell.
+# Test-8: A kLASSCF(trans_sym=True) reference can be used directly.
+# Test-9: A high-spin charged cell gives the same result.
+# Test-10: Unsupported options, 2-RDMs and kLASSI-PDFT raise clear errors.
 
 
 def make_n2(kmesh=(3, 1, 1)):
@@ -218,6 +229,104 @@ class KnownValues(unittest.TestCase):
                     self.assertAlmostEqual(abs(overlap), 1, 6)
                 with self.assertRaisesRegex(NotImplementedError, "make_casdm2"):
                     state.make_casdm2()
+
+    def test_matrix_elements(self):
+        rng = np.random.default_rng(23)
+        for las, charge in ((las_1d, 1), (las_2d, -1), (las_n2, 1)):
+            nk, n = las.nkpts, las.ncas
+            nelec = np.empty((nk, nk, 2), dtype=int)
+            nelec[:] = las.nelecas
+            nelec[np.arange(nk), np.arange(nk), 1] -= charge
+            ci = []
+            for f in range(nk):
+                row = []
+                for state in range(nk):
+                    shape = [cistring.num_strings(n, m) for m in nelec[f, state]]
+                    x = rng.standard_normal((2, *shape))
+                    row.append((x[0] + 1j * x[1]) / np.linalg.norm(x))
+                ci.append(row)
+            ecore, h1, h2 = klassi.ham_2q(las)
+            full, _ = klassi._product_matrix_elements(
+                h1, h2, ci, las.ncas_sub, nelec, ecore)
+            element = cell_pair_matrix_element(h1, CellPairERIs(las), ci, nelec, ecore)
+            for bra, ket in ((0, 0), (1, 1), (0, 1), (1, 0), (0, nk - 1), (nk - 1, 1)):
+                np.testing.assert_allclose(element(bra, ket), full(bra, ket),
+                                           atol=1e-10, rtol=0)
+
+    def check_same(self, actual, expected):
+        """Compare two finished calculations with equal gauge of the products."""
+        for name in ("ham", "ovlp"):
+            np.testing.assert_allclose(getattr(actual, name), getattr(expected, name),
+                                       atol=1e-8, rtol=0)
+        np.testing.assert_allclose(actual.e_tot, expected.e_tot, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(actual.s2, expected.s2, atol=1e-9, rtol=0)
+        np.testing.assert_array_equal(actual.nelec_frs, expected.nelec_frs)
+        for a, b in zip(actual.kernel_kpts(), expected.kernel_kpts()):
+            self.assertEqual(a["target_k"], b["target_k"])
+            np.testing.assert_allclose(a["e_tot"], b["e_tot"], atol=1e-9, rtol=0)
+            np.testing.assert_allclose(actual.make_rdm1s(si=a["si"]),
+                                       expected.make_rdm1s(si=b["si"]), atol=1e-6, rtol=0)
+
+    def test_matches_klassi(self):
+        for las, charge in product((las_1d, las_2d, las_n2), (1, -1)):
+            with self.subTest(kmesh=las.kmesh, ncore=las.ncore, charge=charge):
+                expected = mcscf.KLASSI(las, charge=charge, trans_symm=True)
+                expected.kernel()
+                actual = mcscf.KLASSITransSymm(las, charge=charge)
+                with full_tensor_blocked():
+                    actual.kernel()
+                self.assertTrue(actual.converged)
+                self.assertIsNone(actual.charged_states[0].eris)
+                self.check_same(actual, expected)
+
+    def test_matches_independent_cells(self):
+        for charge in (1, -1):
+            expected = mcscf.KLASSI(las_1d, charge=charge)
+            expected.kernel()
+            actual = mcscf.KLASSITransSymm(las_1d, charge=charge)
+            actual.verbose = 5  # also checks every element without translation
+            actual.stdout = io.StringIO()
+            actual.kernel()
+            np.testing.assert_allclose(actual.e_tot, expected.e_tot, atol=1e-8, rtol=0)
+            for a, b in zip(actual.kernel_kpts(), expected.kernel_kpts()):
+                np.testing.assert_allclose(a["e_tot"], b["e_tot"], atol=1e-8, rtol=0)
+
+    def test_translation_symmetric_klasscf_reference(self):
+        new, old = (mcscf.KLASSCF(las_1d._scf, 2, (1, 1), kmesh=las_1d.kmesh, **options)
+                    for options in ({"trans_sym": True}, {}))
+        with full_tensor_blocked():
+            new.kernel(las_1d.mo_coeff.copy())
+            self.assertTrue(new.converged)
+            actual = mcscf.KLASSITransSymm(new, charge=1)
+            actual.kernel()
+        old.mo_coeff = new.mo_coeff.copy()
+        expected = mcscf.KLASSI(old, charge=1, trans_symm=True)
+        expected.kernel()
+        self.check_same(actual, expected)
+
+    def test_high_spin(self):
+        options = dict(charge=1, charged_spin=3, charged_spin_mult=4)
+        expected = mcscf.KLASSI(las_n2, trans_symm=True, **options)
+        actual = mcscf.KLASSITransSymm(las_n2, **options)
+        expected.kernel()
+        actual.kernel()
+        self.check_same(actual, expected)
+        np.testing.assert_allclose(actual.spin_multiplicity, 4, atol=1e-9)
+
+    def test_unsupported(self):
+        with self.assertRaisesRegex(ValueError, "trans_symm=True"):
+            mcscf.KLASSITransSymm(las_1d, trans_symm=False)
+        with self.assertRaisesRegex(ValueError, "charge"):
+            mcscf.KLASSITransSymm(las_1d, charge=0)
+        lsi = mcscf.KLASSITransSymm(las_1d)
+        lsi.kernel()
+        for name in ("make_rdm2", "make_rdm2s", "make_rdm12", "make_rdm12s",
+                     "make_casdm2", "make_casdm2s", "make_casdm12", "make_casdm12s"):
+            with self.assertRaisesRegex(NotImplementedError, "use KLASSI"):
+                getattr(lsi, name)()
+        pdft = mcpdft.kLASSIPDFT(lsi, "tPBE", grids_level=0)
+        with self.assertRaisesRegex(NotImplementedError, "use KLASSI"):
+            pdft.kernel()
 
 
 if __name__ == "__main__":
