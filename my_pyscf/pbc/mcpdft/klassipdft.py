@@ -56,6 +56,12 @@ class kLASSIPDFT:
             return (block,)
         return tuple(block for block in blocks if block["si"].shape[1])
 
+    def _block_energies(self, blocks):
+        """Return one (e_tot, e_ot, e_mcwfn) triple of arrays per block."""
+        return [np.asarray([self._energy_components(block, state)
+                            for state in range(block["si"].shape[1])]).T
+                for block in blocks]
+
     def _energy_components(self, block, state):
         casdm1s = self.lsi.make_casdm1s(state=state, si=block["si"])
         casdm2 = self.lsi.make_casdm2(state=state, si=block["si"])
@@ -85,10 +91,9 @@ class kLASSIPDFT:
     def kernel(self, target_k=None):
         """Return (e_tot, e_ot, sector results) for one or all momentum blocks."""
         results = []
-        for block in self._momentum_blocks(target_k):
-            states = range(block["si"].shape[1])
-            e_tot, e_ot, e_mcwfn = np.asarray(
-                [self._energy_components(block, state) for state in states]).T
+        blocks = self._momentum_blocks(target_k)
+        for block, energies in zip(blocks, self._block_energies(blocks)):
+            e_tot, e_ot, e_mcwfn = energies
             results.append({
                 "target_k": block["target_k"], "kpt": block["kpt"].copy(),
                 "scaled_k": block["scaled_k"].copy(), "charge": self.lsi.charge,
