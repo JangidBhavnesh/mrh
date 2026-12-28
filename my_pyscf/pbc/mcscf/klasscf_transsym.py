@@ -8,6 +8,9 @@ debug/pbc/klasscf_transsym_plan.md for the implementation steps.
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
+from pyscf import lib
+from pyscf.fci import cistring
+
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
 from mrh.my_pyscf.pbc.mcscf.klasscf import (
     KLASSCF_HessianOperator, KLASSCF_UnitaryGroupGenerators, PBCLASSCFNoSymm,
@@ -183,7 +186,14 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
     change of the one-cell Hamiltonian. Each product needs one JK build.
     """
 
-    def __init__(self, klas, ugg, mo_coeff=None, ci=None, veff_kpts=None, eris=None):
+    def __init__(self, klas, ugg, mo_coeff=None, ci=None, veff_kpts=None,
+                 eris=None, **kwargs):
+        # The optimizer also passes casdm1frs, h2eff and dm1s_kpts for the
+        # parent class. They follow from mo_coeff and ci, and are not needed.
+        unknown = set(kwargs) - {"casdm1frs", "h2eff", "dm1s_kpts"}
+        if unknown:
+            raise TypeError(f"unexpected arguments {sorted(unknown)}")
+        self._reset_response_caches()
         self.las, self.ugg = klas, ugg
         self.mo_coeff = np.asarray(
             klas.mo_coeff if mo_coeff is None else mo_coeff, dtype=complex)
@@ -195,14 +205,21 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
         self.nocc = self.ncore + self.ncas
         self.nkpts, self.nao, self.nmo = self.mo_coeff.shape
         self.active = slice(self.ncore, self.nocc)
+        self.ci_transformers = ugg.ci_transformers
+        self.frozen_ci = set()
 
         self.c0 = klas.get_ref_ci(self.ci)
-        self.casdm1s, casdm2 = klas.make_ref_casdm12([[self.c0]] * klas.nfrags)
-        self.cascm2 = fragment_cumulant(self.casdm1s, casdm2)
+        self.casdm1s, self.casdm2 = klas.make_ref_casdm12([[self.c0]] * klas.nfrags)
+        self.cascm2 = fragment_cumulant(self.casdm1s, self.casdm2)
+        dm1s = np.zeros((2, self.nmo, self.nmo), dtype=complex)
+        dm1s[:, range(self.ncore), range(self.ncore)] = 1.0
+        dm1s[:, self.active, self.active] = self.casdm1s.transpose(0, 2, 1)
+        self.dm1s = np.broadcast_to(dm1s[:, None], (2, self.nkpts) + dm1s.shape[1:])
         if veff_kpts is None:
             veff_kpts = klas.get_veff(klas.cell, dm_kpts=klas.make_dm1s_kpts(
                 self.mo_coeff, self.casdm1s))
-        self.h1s = self._to_mo(klas.get_hcore() + veff_kpts)
+        self.hcore = self._to_mo(np.asarray(klas.get_hcore()))
+        self.h1s = self.hcore + self._to_mo(veff_kpts)
         self.eris = SummedERIs(
             klas, self.mo_coeff, self.ncore, self.ncas) if eris is None else eris
         self.fock1 = generalized_fock(
@@ -213,11 +230,123 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
         self.h1frag = klas.get_h1frag(
             self.mo_coeff, self.casdm1s, veff_kpts, self.h2frag)
         hc = klas.contract_h_frag(self.h1frag, self.h2frag, self.c0)
-        self.e0 = np.vdot(self.c0, hc).real
-        self.hci0 = hc - self.e0 * self.c0
+        energy = np.vdot(self.c0, hc).real
+        self.e0 = [[energy]]  # one cell, one root, as in the parent class
+        self.hci0 = hc - energy * self.c0
 
     def _to_mo(self, matrix_ao):
         return self.mo_coeff.conj().transpose(0, 2, 1) @ matrix_ao @ self.mo_coeff
+
+    # Diagonal, used as the preconditioner. The parent class assembles it.
+
+    def _get_external_diagonal_integrals(self, casdm1_kpts, dtype):
+        """As in the parent class, from momentum-summed integrals.
+
+        The 2-RDM blocks are mean-field products, which are nonzero only for
+        equal pairs of momenta, plus the constant cumulant / nk.
+        """
+        eri = self.eris.pair_diagonals()
+        dm1s, cm2 = self.casdm1s, self.cascm2 / self.nkpts
+        dm1 = dm1s.sum(axis=0)
+
+        occ = slice(self.nocc)
+        pair = np.einsum("kpuv,kuv->kpu", 4.0 * eri["paap_same"][:, occ]
+                         - 2.0 * eri["ppaa_same"][:, occ], casdm1_kpts)
+        jkcaa = pair.real + 2.0 * np.einsum(
+            "kpuv,kuv->kpv", eri["papa_same"][:, occ], casdm1_kpts)
+
+        def contract(name, dm2):
+            return np.einsum("kpwx,wxu->kpu", eri[name], dm2)
+
+        # papa * D2[u,w,u,x]
+        hdm2 = contract("papa", np.einsum("uwux->wxu", cm2))
+        hdm2 += contract("papa_same", np.einsum("uw,ux->wxu", dm1, dm1)
+                         - np.einsum("sux,suw->wxu", dm1s, dm1s))
+        # ppaa * D2[w,x,u,u]
+        half = contract("ppaa", np.einsum("wxuu->wxu", cm2)
+                        + np.einsum("wx,uu->wxu", dm1, dm1))
+        half -= contract("ppaa_same", np.einsum("swu,sux->wxu", dm1s, dm1s))
+        # paap * D2[u,w,x,u]
+        half += contract("paap", np.einsum("uwxu->wxu", cm2)
+                         - np.einsum("suu,sxw->wxu", dm1s, dm1s))
+        half += contract("paap_same", np.einsum("uw,xu->wxu", dm1, dm1))
+        hdm2 += half.conj()
+
+        mo_core = self.mo_coeff[:, :, :self.ncore]
+        dm_core = mo_core @ mo_core.conj().transpose(0, 2, 1)
+        vhf_c = self._to_mo(self.las.get_veff(
+            self.las.cell, dm_kpts=np.stack((dm_core, dm_core)))).mean(axis=0)
+        return vhf_c, self.eris.j_pc, self.eris.k_pc, jkcaa, hdm2
+
+    def _get_Horb_diag_active_active(self):
+        """Exact diagonal for the active-active coordinates.
+
+        For the unit generator e(k) = B[k,m] Y_j the commutator term vanishes
+        and the diagonal is Re tr(e^+ F'(e)). F' depends on e(k) and e(k')
+        only through the two-momentum integrals of SummedERIs.active_blocks.
+        """
+        rotation, n, active = self.ugg.active_active_map, self.ncas, self.active
+        basis = rotation.basis
+        # Y_j from the first Helmert vector, which has weight 1/sqrt(2) at k=0.
+        unit = np.eye(rotation.nvar)[:n**2] if self.nkpts > 1 else np.zeros((0, 0))
+        if not len(unit):
+            return np.zeros(0)
+        gen = np.asarray([rotation.unpack(x)[0] for x in unit]) / basis[0, 0]
+        dm1s = self.casdm1s.transpose(0, 2, 1)
+        eri = self.eris.active_blocks()
+
+        # Terms with one momentum: [h, e] D and the rotation of index p.
+        h1s = self.h1s[:, :, active, active]
+        local = np.zeros((len(gen), self.nkpts), dtype=complex)
+        for h, dm in zip(h1s, dm1s):
+            # tr(e^+ (h e - e h) D)
+            local += np.einsum("jqp,kqr,jrs,sp->jk", gen.conj(), h, gen, dm,
+                               optimize=True)
+            local -= np.einsum("jqp,jqr,krs,sp->jk", gen.conj(), gen, h, dm,
+                               optimize=True)
+        fock_cm2 = np.einsum("kpbcd,qbcd->kpq", self.eris.paaa[:, active],
+                             self.cascm2, optimize=True) / self.nkpts
+        local += np.einsum("jpq,jxp,kxq->jk", gen.conj(), gen.conj(), fock_cm2,
+                           optimize=True)
+
+        # Terms with two momenta: cumulant, then the mean-field response.
+        cm2 = self.cascm2 / self.nkpts
+        pair = np.zeros((len(gen), self.nkpts, self.nkpts), dtype=complex)
+        for name, spec, right in (("ppaa", "KLpxcd,qbcd->KLpqxb", gen),
+                                  ("papa", "KLpbxd,qbcd->KLpqxc", gen.conj()),
+                                  ("paap", "KLpbcx,qbcd->KLpqxd", gen)):
+            kernel = np.einsum(spec, eri[name], cm2, optimize=True)
+            pair += np.einsum("jpq,KLpqxb,jxb->jKL", gen.conj(), kernel, right,
+                              optimize=True)
+        change = np.einsum("jpr,srq->sjpq", gen, dm1s)
+        change -= np.einsum("spr,jrq->sjpq", dm1s, gen)
+        total = change.sum(axis=0)
+        pair += 0.5 * np.einsum("jqp,KLpqrt,jtr->jKL", total, eri["coulomb"], total,
+                                optimize=True)
+        pair -= 0.5 * np.einsum("sjqp,KLptrq,sjtr->jKL", change, eri["exchange"],
+                                change, optimize=True)
+
+        diagonal = np.einsum("km,jk->mj", basis**2, local.real, optimize=True)
+        diagonal += np.einsum("Km,Lm,jKL->mj", basis, basis, pair.real, optimize=True)
+        return diagonal.ravel()
+
+    def _get_Horb_diag(self):
+        return np.concatenate((self._get_Horb_diag_external(),
+                               self._get_Horb_diag_active_active()))
+
+    def _get_Hci_diag(self):
+        """CSF diagonal of the one-cell Hamiltonian."""
+        box = self.las.fciboxes[self.las.ref_cell]
+        hdiag, = box.states_make_hdiag_csf(
+            self.h1frag[None], self.h2frag, self.ncas,
+            self.las.nelecas_sub[self.las.ref_cell])
+        (transformer,), = self.ci_transformers
+        return [np.asarray(transformer.pack_csf(np.asarray(hdiag))).reshape(-1)]
+
+    def update_mo_ci_eri(self, x, h2eff_sub=None):
+        """Apply a step and rebuild the one-cell integrals."""
+        mo1, ci1 = self.update_mo_ci(x)
+        return mo1, ci1, self.las.get_h2frag(mo1)
 
     def _to_h2frag(self, paaa):
         # Completing the momentum sum gives the one-cell integrals.
@@ -230,10 +359,7 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
 
     def _response_dm1s(self, kappa, tdm1s):
         """First-order density in Bloch MOs, (2, nkpts, nmo, nmo)."""
-        dm1s = np.zeros((2, self.nmo, self.nmo), dtype=complex)
-        dm1s[:, range(self.ncore), range(self.ncore)] = 1.0
-        dm1s[:, self.active, self.active] = self.casdm1s.transpose(0, 2, 1)
-        response = kappa[None] @ dm1s[:, None] - dm1s[:, None] @ kappa[None]
+        response = kappa[None] @ self.dm1s - self.dm1s @ kappa[None]
         response[:, :, self.active, self.active] += tdm1s.transpose(0, 2, 1)[:, None]
         return response
 
@@ -269,7 +395,7 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
                     - fragment_potential(self.casdm1s, h2_prime))
         hc = self.las.contract_h_frag(h1_prime, h2_prime, c0)
         gci = hc - np.vdot(c0, hc) * c0
-        gci += self.las.contract_h_frag(self.h1frag, self.h2frag, c1) - self.e0 * c1
+        gci += self.las.contract_h_frag(self.h1frag, self.h2frag, c1) - self.e0[0][0] * c1
         gci -= np.vdot(self.hci0, c1) * c0 + np.vdot(c0, c1) * self.hci0
         gci = 2.0 * gci + self.level_shift * c1
         return self.ugg.pack(gorb, [[gci]] * self.las.nfrags)
@@ -278,8 +404,8 @@ class KLASSCFTransSymm_HessianOperator(KLASSCF_HessianOperator):
 
 
 # Inherited versions of these need full active-space tensors.
-for _name in ("_get_Hdiag", "_get_Horb_diag", "_get_Hci_diag", "update_mo_ci_eri",
-              "make_tdm1s2c_sub", "get_h1eff_response"):
+for _name in ("make_tdm1s2c_sub", "get_h1eff_response", "_get_Horb_active_active",
+              "_get_Horb_diag_matvec"):
     setattr(KLASSCFTransSymm_HessianOperator, _name, _not_implemented(_name))
 del _name
 
