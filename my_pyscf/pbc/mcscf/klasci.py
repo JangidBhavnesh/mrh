@@ -489,7 +489,8 @@ def kernel (las, mo_coeff=None, ci0=None, lroots=None, lweights=None, verbose=0,
                 pack_h2=las.pack_h2,
             )
         else:
-            solver = ImpureProductStateFCISolver(
+            solver_cls = getattr(las, '_product_solver_cls', ImpureProductStateFCISolver)
+            solver = solver_cls(
                 fcisolvers, stdout=las.stdout,
                 lweights=[l[state] for l in lweights], verbose=verbose,
             )
@@ -1023,6 +1024,8 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
             indices = (permutation[:, None] * self.ncas + np.arange(self.ncas)).ravel()
             orbital_phases = np.repeat(phases, self.ncas)
             for name, integrals in (("h1e", h1e), ("h2e", h2e)):
+                if integrals is None:
+                    continue
                 shifted = np.asarray(integrals[np.ix_(*([indices] * integrals.ndim))],
                                      dtype=np.result_type(integrals, orbital_phases))
                 # Chemists' ordering alternates bra and ket orbital indices.
