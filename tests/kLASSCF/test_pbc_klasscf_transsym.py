@@ -41,6 +41,13 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import (
 # Test-14: The Hessian-vector product equals the full-tensor one, with and
 #          without core orbitals, for all sectors and mixed directions.
 # Test-15: Gradient and Hessian equal finite differences of the energy.
+# Test-16: The two-momentum integrals of the Hessian diagonal equal brute-force
+#          sums, also for DF rows with negative sign.
+# Test-17: The Hessian diagonal equals the full-tensor one (external, CI) and
+#          the diagonal of the Hessian-vector product (active-active).
+# Test-18: The CI guess equals the full-tensor guess for every guess type.
+# Test-19: The optimizer converges to the full-tensor energy, starting without
+#          CI vectors, and the full class confirms a zero gradient.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -130,7 +137,7 @@ class KnownValues(unittest.TestCase):
 
     def test_unfinished_methods_raise(self):
         las = make_las()
-        for name in ("kernel", "get_h2cas", "h1e_for_las",
+        for name in ("lassi", "get_h2cas", "h1e_for_las",
                      "make_casdm2"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
@@ -304,6 +311,45 @@ class KnownValues(unittest.TestCase):
         np.testing.assert_allclose(
             summed.paaa_derivative(kappa), ref[:, :, a, a, a] / 3, atol=1e-12)
 
+    def test_diagonal_integrals(self):
+        nmo, ncore, ncas = 4, 1, 2
+        mc, eris, kconserv = self._negative_model(nmo)
+        eris = eris / 3
+        mo = np.asarray([np.eye(nmo)] * 3, dtype=complex)
+        summed = SummedERIs(mc, mo, ncore, ncas)
+        a = slice(ncore, ncore + ncas)
+
+        ref = {name: np.zeros((3, nmo, 2, 2), dtype=complex) for name in (
+            "ppaa", "ppaa_same", "papa", "papa_same", "paap", "paap_same")}
+        for k, k2 in np.ndindex(3, 3):
+            blocks = {
+                "ppaa": np.einsum("ppcd->pcd", eris[k, k, k2][:, :, a, a]),
+                "papa": np.einsum("pupv->puv", eris[k, k2, k][:, a, :, a]),
+                "paap": np.einsum("puvp->puv", eris[k, k2, k2][:, a, a, :])}
+            for name, block in blocks.items():
+                ref[name][k] += block
+                if k == k2:
+                    ref[name + "_same"][k] = block
+        values = summed.pair_diagonals()
+        self.assertEqual(set(values), set(ref))
+        for name in ref:
+            np.testing.assert_allclose(values[name], ref[name], atol=1e-12, err_msg=name)
+
+        aaaa = eris[..., a, a, a, a]
+        ref = {name: np.zeros((3, 3, 2, 2, 2, 2), dtype=complex) for name in (
+            "ppaa", "papa", "paap", "coulomb", "exchange")}
+        for k1, k2, k3 in np.ndindex(3, 3, 3):
+            ref["ppaa"][k1, k2] += aaaa[k1, k2, k3]
+            ref["papa"][k1, k3] += aaaa[k1, k2, k3]
+            ref["paap"][k1, kconserv[k1, k2, k3]] += aaaa[k1, k2, k3]
+        for k1, k2 in np.ndindex(3, 3):
+            ref["coulomb"][k1, k2] = aaaa[k1, k1, k2]
+            ref["exchange"][k1, k2] = aaaa[k1, k2, k2]
+        values = summed.active_blocks()
+        self.assertEqual(set(values), set(ref))
+        for name in ref:
+            np.testing.assert_allclose(values[name], ref[name], atol=1e-12, err_msg=name)
+
     def test_transition_densities(self):
         rng = np.random.default_rng(8)
         mo, ci, ci1 = random_mos(kmf), random_ci(2, rng), random_ci(2, rng)
@@ -399,6 +445,55 @@ class KnownValues(unittest.TestCase):
                     12 * step**2)
                 self.assertAlmostEqual(np.vdot(hop.get_grad(), x).real, gradient, 6)
                 self.assertAlmostEqual(np.vdot(x, hop._matvec(x)).real, second, 5)
+
+    def test_hessian_diagonal(self):
+        for args, kwargs, mo, ci, _ in self._hessian_cases():
+            with self.subTest(ncore=kwargs["ncore"]):
+                old = kLASSCF(*args, **kwargs).get_hop(mo_coeff=mo, ci=ci)
+                new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs).get_hop(
+                    mo_coeff=mo, ci=ci)
+                diagonal = new._get_Hdiag()
+                next_, norb = new.ugg.nvar_orb_external, new.ugg.nvar_orb
+                np.testing.assert_allclose(
+                    diagonal[:next_], old._get_Horb_diag_external(), atol=1e-10)
+                np.testing.assert_allclose(
+                    diagonal[norb:], old._get_Hci_diag()[1], atol=1e-10)
+                for i in range(next_, norb):
+                    x = np.zeros(new.ugg.nvar_tot, dtype=complex)
+                    x[i] = 1.0
+                    self.assertAlmostEqual(
+                        diagonal[i],
+                        new._matvec(x)[i].real - new.level_shift / 2, 10)
+
+    def test_ci_guess(self):
+        mo = random_mos(kmf)
+        old, new = kLASSCF(kmf, 2, (1, 1), kmesh=kmesh), make_las(ref_cell=1)
+        h2 = old.get_h2cas(mo)
+        for gtype in ("aufbau0", "aufbau1"):
+            with self.subTest(gtype):
+                ref = old.get_init_guess_ci(mo, eri_cas=h2, gtype=gtype)
+                guess = new.get_init_guess_ci(mo, gtype=gtype)
+                self.assertEqual(len(guess), 3)
+                np.testing.assert_allclose(guess[2][0], ref[1][0], atol=1e-12)
+        given = [[None], [np.diag([0.6, 0.8])], [None]]
+        for (c,) in new.get_init_guess_ci(mo, ci0=given):
+            np.testing.assert_array_equal(c, given[1][0])
+
+    def test_kernel(self):
+        mo = random_mos(kmf)
+        for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+            with self.subTest(ncore=ncore):
+                args, kwargs = (kmf, ncas, nelecas), dict(kmesh=kmesh, ncore=ncore)
+                old = kLASSCF(*args, **kwargs)
+                new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs)
+                for las in (old, new):
+                    las.conv_tol_grad = 1e-6
+                    las.max_cycle_macro = 50
+                    las.kernel(mo_coeff=mo)
+                    self.assertTrue(las.converged)
+                self.assertAlmostEqual(new.e_tot, np.real(old.e_tot), 8)
+                gradient = old.get_grad(mo_coeff=new.mo_coeff, ci=new.ci)
+                self.assertLess(np.linalg.norm(gradient), 2e-6)
 
 
 if __name__ == "__main__":
