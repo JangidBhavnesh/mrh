@@ -1,8 +1,7 @@
 """k-LASSCF with translation-symmetric storage (under development).
 
 Every cell carries the same CI vector, so only reference-cell quantities are
-needed and no (nkpts*ncas)**4 tensor should ever be formed. See
-debug/pbc/klasscf_transsym_plan.md for the implementation steps.
+needed and no (nkpts*ncas)**4 tensor should ever be formed.
 """
 
 import numpy as np
