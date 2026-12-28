@@ -8,8 +8,11 @@ debug/pbc/klasscf_transsym_plan.md for the implementation steps.
 import numpy as np
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCITransSymm
-from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm
+from mrh.my_pyscf.pbc.mcscf.klasscf import (
+    KLASSCF_UnitaryGroupGenerators, PBCLASSCFNoSymm,
+)
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
+from mrh.my_pyscf.pbc.util.checks import _check_shape
 
 # Author: Bhavnesh Jangid
 
@@ -33,6 +36,108 @@ def fragment_cumulant(casdm1s, casdm2):
     return cascm2
 
 
+class TransSymmActiveRotationMap:
+    """Real coordinates of the active rotations that mix different cells.
+
+    A k-diagonal kappa is translation symmetric, and its block inside one cell
+    is the average of kappa(k) over k. That block is redundant with the CI
+    vectors, so it is removed with an orthonormal real basis whose nk-1
+    vectors sum to zero over k:
+
+        kappa(k) = sum_m basis[k,m] X_m,  X_m anti-Hermitian (ncas**2 reals)
+
+    This spans the same space as ActiveActiveRotationMap, without its
+    (nk*ncas)**2 pair map and SVD. unpack is an isometry (Frobenius norm) and
+    pack is both its adjoint and the projection onto this space.
+    """
+
+    def __init__(self, nkpts, ncas):
+        self.nkpts, self.ncas = nkpts, ncas
+        # Helmert basis: column m averages k <= m against k = m+1.
+        self.basis = np.zeros((nkpts, nkpts - 1))
+        for m in range(nkpts - 1):
+            self.basis[:m+1, m] = 1.0
+            self.basis[m+1, m] = -(m + 1.0)
+            self.basis[:, m] /= np.sqrt((m + 1.0) * (m + 2.0))
+        self._lower = np.tril_indices(ncas, -1)
+
+    @property
+    def nvar(self):
+        """Number of independent real coordinates."""
+        return (self.nkpts - 1) * self.ncas**2
+
+    def pack(self, kappa_active):
+        kappa = np.asarray(kappa_active)
+        _check_shape(kappa, (self.nkpts, self.ncas, self.ncas), label="kappa_active")
+        x = np.tensordot(self.basis, kappa, axes=(0, 0))
+        x = (x - x.conj().transpose(0, 2, 1)) / 2.0
+        a, b = self._lower
+        lower = np.sqrt(2.0) * x[:, a, b]
+        diagonal = np.einsum("maa->ma", x).imag
+        return np.concatenate(
+            (diagonal, lower.real, lower.imag), axis=1).ravel().astype(complex)
+
+    def unpack(self, coordinates):
+        coordinates = np.asarray(coordinates).reshape(-1)
+        _check_shape(coordinates, (self.nvar,), label="active-active coordinates")
+        if np.any(np.abs(coordinates.imag) > 1e-12):
+            raise ValueError("active-active coordinates must be real")
+        n, npair = self.ncas, len(self._lower[0])
+        diagonal, real, imag = np.split(
+            coordinates.real.reshape(self.nkpts - 1, n**2), (n, n + npair), axis=1)
+        x = np.zeros((self.nkpts - 1, n, n), dtype=complex)
+        a, b = self._lower
+        x[:, a, b] = (real + 1j * imag) / np.sqrt(2.0)
+        x[:, b, a] = (-real + 1j * imag) / np.sqrt(2.0)
+        x[:, range(n), range(n)] = 1j * diagonal
+        return np.tensordot(self.basis, x, axes=(1, 0))
+
+
+class KLASSCFTransSymm_UnitaryGroupGenerators(KLASSCF_UnitaryGroupGenerators):
+    """Orbital variables plus the CI vector of the reference cell only.
+
+    The packed CI vector is sqrt(nk) times the reference-cell CSF vector.
+    Packed vectors then have the same dot products as the full vectors with
+    equal CI in all cells: pack(g) @ pack(x) sums over all cells, and no other
+    factor of nk is needed in gradients or Hessian-vector products.
+
+    pack_ci reads the reference cell from a list over cells; unpack_ci returns
+    such a list, whose entries share one read-only array.
+    """
+
+    def __init__(self, klas, mo_coeff=None, ci=None, mo_phase=None):
+        self.ref_cell = klas.ref_cell
+        self.nfrags = klas.nfrags
+        super().__init__(klas, mo_coeff=mo_coeff, ci=ci, mo_phase=mo_phase)
+        # The parent routines below then work on a list with one cell.
+        if self.ci is not None:
+            self.ci = [self.ci[self.ref_cell]]
+
+    def _init_orb(self, klas, mo_coeff, ci):
+        nonfrozen = self._init_external_orb(klas)
+        if not np.all(nonfrozen[self.ncore:self.ncore + klas.ncas]):
+            raise NotImplementedError(
+                "translation-symmetric k-LASSCF does not support frozen active orbitals")
+        self.active_active_map = TransSymmActiveRotationMap(self.nkpts, klas.ncas)
+
+    def _init_ci(self, klas, mo_coeff, ci):
+        if self.frozen_ci:
+            raise NotImplementedError(
+                "translation-symmetric k-LASSCF does not support frozen CI")
+        super()._init_ci(klas, mo_coeff, ci)
+        self.ci_transformers = [self.ci_transformers[self.ref_cell]]
+
+    def pack_ci(self, ci_sub):
+        if len(ci_sub) != self.nfrags:
+            raise ValueError("CI input must contain one entry per cell")
+        return np.sqrt(self.nkpts) * super().pack_ci([ci_sub[self.ref_cell]])
+
+    def unpack_ci(self, x_ci):
+        (c,), = super().unpack_ci(np.asarray(x_ci) / np.sqrt(self.nkpts))
+        c.setflags(write=False)
+        return [[c] for _ in range(self.nfrags)]
+
+
 class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
     """Periodic LASSCF object with one CI vector shared by all cells.
 
@@ -42,6 +147,7 @@ class PBCLASSCFTransSymm(PBCLASSCFNoSymm):
 
     trans_sym = True
     ref_cell = 0
+    _ugg = KLASSCFTransSymm_UnitaryGroupGenerators
 
     set_ref_cell = PBCLASCITransSymm.set_ref_cell
     _sanity_check_active_space_consistency = (
@@ -164,7 +270,7 @@ for _name in (
         "states_make_casdm2", "state_make_casdm2", "make_casdm2",
         "make_casdm2s", "make_casdm3", "make_casdm3s",
         # Derivatives and optimization
-        "get_ugg", "get_grad", "get_grad_orb", "get_grad_ci", "get_hop",
+        "get_grad", "get_grad_orb", "get_grad_ci", "get_hop",
         "kernel", "lassi"):
     setattr(PBCLASSCFTransSymm, _name, _not_implemented(_name))
 del _name

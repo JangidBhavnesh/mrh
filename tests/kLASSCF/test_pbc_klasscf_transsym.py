@@ -26,6 +26,8 @@ from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_fragment_eris
 # Test-6: The fixed-CI energy equals the full-tensor energy, for complex
 #         orbitals and CI, with and without core orbitals. exxdiv is rejected.
 # Test-7: CI vectors may differ between cells only by a phase.
+# Test-8: The packed variables span the same rotations as the full class, and
+#         give the same dot products when all cells have equal CI.
 
 kmf = None
 kmesh = (3, 1, 1)
@@ -116,7 +118,7 @@ class KnownValues(unittest.TestCase):
     def test_unfinished_methods_raise(self):
         las = make_las()
         for name in ("kernel", "get_h2cas", "h1e_for_las",
-                     "make_casdm2", "get_ugg", "get_grad", "get_hop"):
+                     "make_casdm2", "get_grad", "get_hop"):
             with self.subTest(name), self.assertRaisesRegex(NotImplementedError, name):
                 getattr(las, name)()
 
@@ -200,6 +202,35 @@ class KnownValues(unittest.TestCase):
         ci[2] = [np.array([[0.8, 0.0], [0.0, -0.6]], dtype=complex)]
         with self.assertRaisesRegex(ValueError, "cell 2 differs"):
             las.get_ref_ci(ci)
+
+    def test_variables(self):
+        rng = np.random.default_rng(4)
+        mo = random_mos(kmf)
+        for ncas, nelecas, ncore in ((2, (1, 1), 0), (1, (1, 0), 1)):
+            with self.subTest(ncore=ncore):
+                ci = random_ci(ncas, rng)
+                args, kwargs = (kmf, ncas, nelecas), dict(kmesh=kmesh, ncore=ncore)
+                old = kLASSCF(*args, **kwargs).get_ugg(mo_coeff=mo, ci=ci)
+                new = kLASSCF(*args, trans_sym=True, ref_cell=1, **kwargs).get_ugg(
+                    mo_coeff=mo, ci=ci)
+                self.assertEqual(new.nvar_orb, old.nvar_orb)
+                self.assertEqual(3 * new.nvar_ci, old.nvar_ci)
+
+                x = rng.standard_normal((2, 2, 3, 2, 2))
+                k1, k2 = x[:, 0] + 1j * x[:, 1]
+                k1, k2 = (k - k.conj().transpose(0, 2, 1) for k in (k1, k2))
+                np.testing.assert_allclose(
+                    new.unpack_orb(new.pack_orb(k1)), old.unpack_orb(old.pack_orb(k1)),
+                    atol=1e-12)
+
+                c1, c2 = random_ci(ncas, rng), random_ci(ncas, rng)
+                self.assertAlmostEqual(
+                    np.vdot(new.pack(k1, c1), new.pack(k2, c2)).real,
+                    np.vdot(old.pack(k1, c1), old.pack(k2, c2)).real, 11)
+
+                y = new.pack(k1, c1)
+                np.testing.assert_allclose(new.pack(*new.unpack(y)), y, atol=1e-12)
+                np.testing.assert_allclose(new.unpack(y)[1][2][0], c1[2][0], atol=1e-12)
 
 
 if __name__ == "__main__":
