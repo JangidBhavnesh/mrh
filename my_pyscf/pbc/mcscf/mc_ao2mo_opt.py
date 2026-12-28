@@ -200,6 +200,16 @@ def _channel(cache, groups, output, shape, left_slice, right_slice, nkpts, works
                     output[ki, kj, right_start:right_stop] = blocks[position]
 
 
+def _core_terms_block(z, sign, ncore, nkpts):
+    """Contribution of the rows z[Q,p,q] of one pair (k,k) to j_pc and k_pc."""
+    diagonal = np.diagonal(z, axis1=1, axis2=2)
+    j = diagonal.T @ (diagonal[:, :ncore] * sign[:, None]) / nkpts
+    pa, ap = z[:, :, :ncore], z[:, :ncore, :]
+    exchange = np.einsum('Lpc,Lpc,L->pc', pa, pa, sign) / (3 * nkpts)
+    exchange += 2 * np.einsum('Lpc,Lcp,L->pc', pa, ap, sign).conj() / (3 * nkpts)
+    return j, exchange
+
+
 def _core_terms(cache, nkpts, nmo, ncore, dtype, workspace_bytes):
     j_pc = np.zeros((nkpts, nmo, ncore), dtype=dtype)
     k_pc = np.zeros_like(j_pc)
@@ -211,12 +221,7 @@ def _core_terms(cache, nkpts, nmo, ncore, dtype, workspace_bytes):
         for start in range(0, len(signs), rows):
             stop = min(len(signs), start + rows)
             z = cache.read((k, k), start, stop, (slice(None), slice(None)))
-            sign = signs[start:stop]
-            diagonal = np.diagonal(z, axis1=1, axis2=2)
-            j = diagonal.T @ (diagonal[:, :ncore] * sign[:, None]) / nkpts
-            pa, ap = z[:, :, :ncore], z[:, :ncore, :]
-            exchange = np.einsum('Lpc,Lpc,L->pc', pa, pa, sign) / (3 * nkpts)
-            exchange += 2 * np.einsum('Lpc,Lcp,L->pc', pa, ap, sign).conj() / (3 * nkpts)
+            j, exchange = _core_terms_block(z, signs[start:stop], ncore, nkpts)
             j_pc[k] += j if np.dtype(dtype).kind == 'c' else j.real
             k_pc[k] += exchange if np.dtype(dtype).kind == 'c' else exchange.real
     return j_pc, k_pc
@@ -429,6 +434,8 @@ class SummedERIs:
         ppaa : (nk, nk, nmo, nmo, nact, nact), labels k1 and k2, summed over k3
         paaa : (nk, nmo, nact, nact, nact), as from build_summed_paaa
         pa, ap : {(ki, kj): L[Q,p,q]} with the second or first orbital active
+        j_pc, k_pc : (nk, nmo, ncore) core terms, as from build_eris
+        ppaa_same : (nk, nmo, nact, nact), (p k, p k | c k, d k) not summed
 
     Memory is O(nk^2 (nmo^2 n^2 + naux nmo n)), held in RAM. The periodic 1/nk
     factor is included.
@@ -449,6 +456,9 @@ class SummedERIs:
         self.active = active = slice(ncore, ncore + ncas)
         self.kconserv = kconserv
         self.pa, self.ap = {}, {}
+        self.j_pc = np.zeros((nkpts, nmo, ncore), dtype=complex)
+        self.k_pc = np.zeros_like(self.j_pc)
+        self.ppaa_same = np.empty((nkpts, nmo, ncas, ncas), dtype=complex)
         self.ppaa = np.empty((nkpts, nkpts, nmo, nmo, ncas, ncas), dtype=complex)
 
         workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
@@ -456,13 +466,20 @@ class SummedERIs:
             mc, mo_kpts[:, :, active], kconserv, workspace_bytes)
         right = {transfer: _signed_opposite(factors, self.signs, kconserv, transfer)
                  for transfer in factors}
-        for pair, factor, _ in _joined_pair_factors(
+        for pair, factor, sign in _joined_pair_factors(
                 mydf, mo_kpts, kpts, workspace_bytes):
             # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
             self.ppaa[pair] = np.tensordot(
                 factor, right[self._transfer(pair)], axes=(0, 0)) / nkpts
             self.pa[pair] = factor[:, :, active].copy()
             self.ap[pair] = factor[:, active].copy()
+            if pair[0] == pair[1]:
+                k = pair[0]
+                self.j_pc[k], self.k_pc[k] = _core_terms_block(
+                    factor, sign, ncore, nkpts)
+                self.ppaa_same[k] = np.einsum(
+                    'Lpp,L,Lcd->pcd', factor, sign, factor[:, active, active],
+                    optimize=True) / nkpts
         self.paaa = self.ppaa[:, :, :, active].sum(axis=1)
 
     def _transfer(self, pair):
@@ -499,6 +516,68 @@ class SummedERIs:
                 self._transfer(pair)].reshape(-1, ncas**2)
             result[pair[0]] += change.reshape(nmo, ncas, ncas, ncas) / nkpts
         return result
+
+    def pair_diagonals(self):
+        """Elements with the general orbital p repeated, (nk, nmo, nact, nact).
+
+        papa and paap are (p k, u k2 | p k, v k4) and (p k, u k2 | v k2, p k)
+        summed over k2; the _same arrays have only the term k2 = k.
+        """
+        shape = (self.nkpts, self.nmo, self.ncas, self.ncas)
+        out = {name: np.zeros(shape, dtype=complex)
+               for name in ('papa', 'papa_same', 'paap', 'paap_same')}
+        for pair, left in self.pa.items():
+            k, k2 = pair
+            transfer = self._transfer(pair)
+            left = left * self.signs[transfer][:, None, None] / self.nkpts
+            papa = np.einsum('Lpu,Lpv->puv', left, self.pa[k, transfer[k]],
+                             optimize=True)
+            paap = np.einsum('Lpu,Lvp->puv', left, self.ap[k2, k], optimize=True)
+            out['papa'][k] += papa
+            out['paap'][k] += paap
+            if k == k2:
+                out['papa_same'][k], out['paap_same'][k] = papa, paap
+        out['ppaa'] = np.einsum('kkppcd->kpcd', self.ppaa)
+        out['ppaa_same'] = self.ppaa_same
+        return out
+
+    def active_blocks(self):
+        """Active-orbital integrals (a k1, b k2 | c k3, d k4) with two labels.
+
+        ppaa : labels (k1, k2), summed over k3
+        papa : labels (k1, k3), summed over k2
+        paap : labels (k1, k4), summed over k2
+        coulomb : (a k, b k | c k', d k'), labels (k, k')
+        exchange : (a k, b k' | c k', d k), labels (k, k')
+
+        Each has shape (nk, nk, nact, nact, nact, nact).
+        """
+        nkpts, npair = self.nkpts, self.ncas**2
+        groups = {}
+        for pair in self.pa:
+            groups.setdefault(self._transfer(pair), []).append(pair)
+        names = ('papa', 'paap', 'coulomb', 'exchange')
+        out = {name: np.zeros((nkpts, nkpts, npair, npair), dtype=complex)
+               for name in names}
+        for transfer, pairs in groups.items():
+            left = np.stack([self.pa[pair][:, self.active] for pair in sorted(pairs)], axis=1)
+            left = left.reshape(-1, nkpts * npair)
+            sign = self.signs[transfer][:, None, None]
+            right = np.stack([sign * self.pa[k3, k4][:, self.active]
+                              for k3, k4 in enumerate(transfer)], axis=1)
+            eri = left.T @ right.reshape(-1, nkpts * npair) / nkpts
+            eri = eri.reshape(nkpts, npair, nkpts, npair).transpose(0, 2, 1, 3)
+            k4 = np.asarray(transfer)
+            out['papa'] += eri
+            out['paap'][:, k4] += eri
+            for k1, k2 in pairs:
+                out['exchange'][k1, k2] = eri[k1, k2]
+                if k1 == k2:
+                    out['coulomb'][k1] = eri[k1]
+        shape = (nkpts, nkpts) + (self.ncas,) * 4
+        out = {name: value.reshape(shape) for name, value in out.items()}
+        out['ppaa'] = self.ppaa[:, :, self.active, self.active]
+        return out
 
 
 def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
