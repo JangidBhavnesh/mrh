@@ -41,11 +41,21 @@ import numpy as np
 from pyscf import lib
 from pyscf.pbc.lib import kpts_helper
 
+from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCIChargedTransSymm
 from mrh.my_pyscf.pbc.mcscf.mc_ao2mo_opt import build_cell_pair_eris
+from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 from mrh.my_pyscf.pbc.util.transym import TranslationSymm
 from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 
 # Author: Bhavnesh Jangid
+
+
+def _not_implemented(name, reason):
+    """Block an inherited method that needs a full active-space tensor."""
+    def method(self, *args, **kwargs):
+        raise NotImplementedError(f"{name} is not implemented in {type(self).__name__}: {reason}")
+    method.__name__ = name
+    return method
 
 
 class CellPairERIs:
@@ -121,3 +131,113 @@ class CellPairERIs:
             raise NotImplementedError(
                 'CellPairERIs only gives the four-index block of one cell')
         return self.h2frag
+
+
+def cell_potential(casdm1s, eris):
+    """Mean field on every cell from the electrons of all other cells.
+
+        v[g,s] = sum_(f != g) [ (g g|f f) D_f - (g f|f g) D_f,s ]
+
+    casdm1s has shape (nk, 2, n, n) and holds <p^+ q>. Returns the same shape.
+    """
+    casdm1s = np.asarray(casdm1s)
+    casdm1 = casdm1s.sum(axis=1)
+    potential = np.empty(casdm1s.shape, dtype=complex)
+    for g in range(eris.nkpts):
+        others = np.arange(eris.nkpts) != g
+        coulomb = np.einsum('fpqrs,frs->pq', eris.coulomb(g, g)[others], casdm1[others])
+        exchange = np.einsum('fpsrq,fxrs->xpq', eris.exchange(g, g)[others], casdm1s[others])
+        potential[g] = coulomb - exchange
+    return potential
+
+
+class CellPairProductStateFCISolver(ImpureProductStateFCISolver):
+    """Product-state CI solver that takes CellPairERIs as h2.
+
+    The CI iterations, guesses and gradients of the parent class only read the
+    one-cell integrals. Only the mean field and the energy are replaced: they
+    are summed over pairs of cells instead of contracting a full 2-RDM.
+    """
+
+    def _cell_terms(self, h1, eris, ci, norb_f, nelec_f):
+        """Return h1 blocks, 1-RDMs, mean fields, and one-cell energies."""
+        nkpts, ncas = eris.nkpts, eris.ncas
+        cells = np.arange(nkpts)
+        dm1s = np.stack(self.make_rdm1s(ci, norb_f, nelec_f))
+        dm1s = dm1s.reshape(2, nkpts, ncas, nkpts, ncas)[:, cells, :, cells]
+        if h1.ndim < 3:
+            h1 = np.stack([h1, h1])
+        h1 = h1.reshape(2, nkpts, ncas, nkpts, ncas)[:, cells, :, cells]
+        energies = np.einsum('fspq,fspq->f', h1, dm1s).astype(complex)
+        for f, (c, solver) in enumerate(zip(ci, self.fcisolvers)):
+            dm2 = solver.make_rdm2(c, norb_f[f], self._get_nelec(solver, nelec_f[f]))
+            energies[f] += .5 * np.einsum('pqrs,pqrs->', eris.h2frag, np.asarray(dm2))
+        return h1, dm1s, cell_potential(dm1s, eris), energies
+
+    def energy_elec(self, h1, h2, ci, norb_f, nelec_f, ecore=0, **kwargs):
+        _, dm1s, potential, energies = self._cell_terms(h1, h2, ci, norb_f, nelec_f)
+        return ecore + energies.sum() + .5 * np.einsum('fspq,fspq->', potential, dm1s)
+
+    def project_hfrag(self, h1, h2, ci, norb_f, nelec_f, ecore=0, **kwargs):
+        h1, dm1s, potential, energies = self._cell_terms(h1, h2, ci, norb_f, nelec_f)
+        coupling = np.einsum('fspq,fspq->f', potential, dm1s)
+        total = ecore + energies.sum() + .5 * coupling.sum()
+        # The CI energy of cell f plus h0eff[f] is the total energy.
+        return list(h1 + potential), list(total - energies - coupling), ci
+
+    make_rdm2 = _not_implemented('make_rdm2', 'it is a full active-space 2-RDM')
+
+
+class PBCLASCIChargedCellPair(PBCLASCIChargedTransSymm):
+    """Charged k-LASCI from CellPairERIs instead of the full integrals.
+
+    The CI vectors of all cells are optimized, as in the parent class: the
+    charge breaks translation symmetry, so the neutral cells relax differently.
+    get_h2cas returns a CellPairERIs object. eris can be set beforehand to share
+    one object between calculations with the same active orbitals.
+    """
+
+    _product_solver_cls = CellPairProductStateFCISolver
+    eris = None
+
+    def get_h2cas(self, mo_coeff=None):
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        active = np.asarray(mo_coeff)[:, :, self.ncore:self.ncore + self.ncas]
+        if self.eris is None or not np.array_equal(self.eris.mo_cas, active):
+            self.eris = CellPairERIs(self, mo_coeff)
+            self._keys.add('eris')
+        return self.eris
+
+    h2e_for_cas = get_h2cas
+
+    def h1e_for_las(self, mo_coeff=None, ci=None, eri_cas=None, casdm1frs=None):
+        """One-electron Hamiltonian of every cell in the field of the others.
+
+        Returns one (1, 2, n, n) array per cell. It is used for the CI guess.
+        """
+        if mo_coeff is None:
+            mo_coeff = self.mo_coeff
+        if eri_cas is None:
+            eri_cas = self.get_h2cas(mo_coeff)
+        if casdm1frs is None:
+            casdm1frs = self.states_make_casdm1s_sub(ci=ci)
+        h1eff = self.h1e_for_cas(mo_coeff=mo_coeff)[0]
+        n = self.ncas
+        potential = cell_potential([dm[0] for dm in casdm1frs], eri_cas)
+        return [(h1eff[f*n:f*n+n, f*n:f*n+n] + v)[None] for f, v in enumerate(potential)]
+
+    get_h1eff = get_h1las = h1e_for_las
+
+    def _check_translation_symmetry(self, mo_coeff, h1e, h2e):
+        # CellPairERIs are translation symmetric by construction.
+        super()._check_translation_symmetry(mo_coeff, h1e, None)
+
+
+for _name in ('get_h2eff', 'ao2mo', '_get_h2eff_df', 'get_h2eff_slice',
+              'energy_elec', 'states_energy_elec', 'states_make_casdm2',
+              'state_make_casdm2', 'make_casdm2', 'make_casdm2s',
+              'make_casdm3', 'make_casdm3s', 'lassi'):
+    setattr(PBCLASCIChargedCellPair, _name,
+            _not_implemented(_name, 'it needs full active-space tensors'))
+del _name
