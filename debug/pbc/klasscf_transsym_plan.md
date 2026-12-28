@@ -17,15 +17,16 @@
    - Use the local cumulant (n⁴) in the orbital gradient. Orbital phases cancel for one-cell quantities (found in step 2), so no gauge transform is needed.
    - The gradient uses `paaa` summed over two momenta, built from the density-fitting factors (no nk³ file).
    - Gate: `gradient` check passes for all three sectors.
-4. [ ] **Hessian-vector product**, one sector at a time
-   - ext-ext, then ext-CI, CI-CI, and last the active-active terms with folded (nk·n²)² matrices.
-   - Confirm that `tcm2` and `h2_prime` reduce to n⁴ blocks; so far this is only derived on paper.
+4. [x] **Hessian-vector product**
+   - One formula, the linearized gradient plus a commutator, covers all sectors. The folded (nk·n²)² active-active matrices are not needed.
+   - `tcm2` and `h2_prime` reduce to n⁴ blocks (checked against the full tensors).
+   - Uses `SummedERIs`: `ppaa` summed over one momentum, and density-fitting factors in place of `papa`/`paap`. No nk³ files.
    - Gate: all nine `hessian` entries pass.
 5. [ ] **Optimizer**
    - Move the full-H2 calls in `kernel` (`ci_cycle`, `_fixed_ci_energies`, Hessian diagonal) behind small overridable methods; old results must not change.
    - Gate: `--full` passes, and the existing `tests/kLASSCF` tests still pass.
-6. [ ] **Half-summed `ppaa`/`papa`/`paap`** (nk³ to nk² storage)
-   - Build them directly from density-fitting factors; keep the nk² slices the Hessian diagonal needs.
+6. [ ] **Memory of the nk² integrals** (`SummedERIs`, built in step 4, is held in RAM)
+   - Respect `max_memory` (spill to disk if needed); keep the nk² slices the Hessian diagonal needs.
    - Gate: same checks, plus peak memory and time against the old class at growing nk.
 7. [ ] **Large run and downstream**
    - Try 3x3x3 with 10 active orbitals per cell and record peak memory.
@@ -33,4 +34,4 @@
 
 **Main risks:** missed symmetry breaking (check final states with the old class on small meshes).
 
-**Order:** energy and gradient no longer need nk³ files, but steps 4-5 use the existing ones for the Hessian, so large systems only benefit after step 6. This order keeps each step easy to check.
+**Order:** energy, gradient and Hessian-vector products no longer need nk³ files. The Hessian diagonal (step 5) is the last quantity that uses them.
