@@ -413,6 +413,94 @@ def build_summed_paaa(mc, mo_kpts, ncore, ncas, kconserv=None):
     return paaa.reshape(nkpts, nmo, ncas, ncas, ncas) / nkpts
 
 
+class SummedERIs:
+    """Momentum-summed ERIs and their derivatives for orbital rotations.
+
+    The cumulant of a translation-symmetric LAS state does not depend on k, so
+    its Hessian needs only
+
+        P[k1][p,b,c,d] = sum_(k2,k3) (p k1, b k2 | c k3, d k4)
+
+    (paaa, see build_summed_paaa) and dP under C(k) -> C(k)(1 + kappa(k)).
+    The rotation of b needs ppaa summed over k3. The rotations of c and d are
+    applied to the DF factors, so papa and paap blocks are never formed.
+
+    Attributes:
+        ppaa : (nk, nk, nmo, nmo, nact, nact), labels k1 and k2, summed over k3
+        paaa : (nk, nmo, nact, nact, nact), as from build_summed_paaa
+        pa, ap : {(ki, kj): L[Q,p,q]} with the second or first orbital active
+
+    Memory is O(nk^2 (nmo^2 n^2 + naux nmo n)), held in RAM. The periodic 1/nk
+    factor is included.
+    """
+
+    def __init__(self, mc, mo_kpts, ncore, ncas, kconserv=None):
+        mydf = mc._scf.with_df
+        kpts = np.asarray(mc._scf.kpts)
+        mo_kpts = np.asarray(mo_kpts, dtype=complex)
+        nkpts, _, nmo = mo_kpts.shape
+        if len(kpts) != nkpts or not 0 <= ncore < ncore + ncas <= nmo:
+            raise ValueError('Invalid k-point or active-space dimensions')
+        if mydf._cderi is None:
+            mydf.build()
+        if kconserv is None:
+            kconserv = kpts_helper.get_kconserv(mydf.cell, kpts)
+        self.nkpts, self.nmo, self.ncas = nkpts, nmo, ncas
+        self.active = active = slice(ncore, ncore + ncas)
+        self.kconserv = kconserv
+        self.pa, self.ap = {}, {}
+        self.ppaa = np.empty((nkpts, nkpts, nmo, nmo, ncas, ncas), dtype=complex)
+
+        workspace_bytes = max(1e6, 0.4e6 * (mc.max_memory - lib.current_memory()[0]))
+        factors, self.signs = _fragment_factors(
+            mc, mo_kpts[:, :, active], kconserv, workspace_bytes)
+        right = {transfer: _signed_opposite(factors, self.signs, kconserv, transfer)
+                 for transfer in factors}
+        for pair, factor, _ in _joined_pair_factors(
+                mydf, mo_kpts, kpts, workspace_bytes):
+            # Deliberately no conjugation: PySCF uses Zij.T @ Zkl.
+            self.ppaa[pair] = np.tensordot(
+                factor, right[self._transfer(pair)], axes=(0, 0)) / nkpts
+            self.pa[pair] = factor[:, :, active].copy()
+            self.ap[pair] = factor[:, active].copy()
+        self.paaa = self.ppaa[:, :, :, active].sum(axis=1)
+
+    def _transfer(self, pair):
+        return tuple(int(k) for k in self.kconserv[pair])
+
+    def paaa_derivative(self, kappa):
+        """First-order change of paaa for C(k) -> C(k)(1 + kappa(k))."""
+        kappa = np.asarray(kappa)
+        _check_shape(kappa, (self.nkpts, self.nmo, self.nmo), label='kappa')
+        nkpts, nmo, ncas = self.nkpts, self.nmo, self.ncas
+        rotated = kappa[:, :, self.active]
+
+        # Bra index p, then ket index b.
+        result = np.stack([np.tensordot(k.conj(), p, axes=(0, 0))
+                           for k, p in zip(kappa, self.paaa)])
+        for k1, k2 in np.ndindex(nkpts, nkpts):
+            result[k1] += np.einsum('pxcd,xb->pbcd', self.ppaa[k1, k2],
+                                    rotated[k2], optimize=True)
+
+        # Indices c (bra) and d (ket): rotate the summed right-hand factors.
+        factors = {}
+        for pair, pa in self.pa.items():
+            k3, k4 = pair
+            change = rotated[k3].conj().T @ pa + self.ap[pair] @ rotated[k4]
+            transfer = self._transfer(pair)
+            if transfer in factors:
+                factors[transfer] += change
+            else:
+                factors[transfer] = change
+        right = {transfer: _signed_opposite(factors, self.signs, self.kconserv, transfer)
+                 for transfer in factors}
+        for pair, pa in self.pa.items():
+            change = pa.reshape(-1, nmo * ncas).T @ right[
+                self._transfer(pair)].reshape(-1, ncas**2)
+            result[pair[0]] += change.reshape(nmo, ncas, ncas, ncas) / nkpts
+        return result
+
+
 def build_fragment_eris(mc, mo_cas_kpts, kconserv=None):
     """Build the Wannier ERIs of one cell without the full active space.
 
