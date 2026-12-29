@@ -40,6 +40,11 @@ from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 # Test-8: A kLASSCF(trans_sym=True) reference can be used directly.
 # Test-9: A high-spin charged cell gives the same result.
 # Test-10: Unsupported options and 2-RDMs raise clear errors.
+# Test-11: Several local roots per cell agree with KLASSI, and the lowest energies
+#          never rise when roots are added.
+# Test-12: They also agree with roots solved independently in every cell.
+# Test-13: The local roots are orthonormal, the first one is the charged k-LASCI
+#          state, and too many roots are refused.
 
 
 def make_n2(kmesh=(3, 1, 1)):
@@ -266,16 +271,21 @@ class KnownValues(unittest.TestCase):
     def check_same(self, actual, expected):
         """Compare two finished calculations with equal gauge of the products."""
         for name in ("ham", "ovlp"):
-            np.testing.assert_allclose(getattr(actual, name), getattr(expected, name),
-                                       atol=1e-8, rtol=0)
+            a, b = getattr(actual, name), getattr(expected, name)
+            if actual.nroots > 1:
+                # The phase between two local roots is arbitrary.
+                a, b = abs(a), abs(b)
+            np.testing.assert_allclose(a, b, atol=1e-8, rtol=0)
         np.testing.assert_allclose(actual.e_tot, expected.e_tot, atol=1e-9, rtol=0)
         np.testing.assert_allclose(actual.s2, expected.s2, atol=1e-9, rtol=0)
         np.testing.assert_array_equal(actual.nelec_frs, expected.nelec_frs)
         for a, b in zip(actual.kernel_kpts(), expected.kernel_kpts()):
             self.assertEqual(a["target_k"], b["target_k"])
             np.testing.assert_allclose(a["e_tot"], b["e_tot"], atol=1e-9, rtol=0)
-            np.testing.assert_allclose(actual.make_rdm1s(si=a["si"]),
-                                       expected.make_rdm1s(si=b["si"]), atol=1e-6, rtol=0)
+            for state in range(actual.nroots):
+                np.testing.assert_allclose(
+                    actual.make_rdm1s(state, si=a["si"]),
+                    expected.make_rdm1s(state, si=b["si"]), atol=1e-6, rtol=0)
 
     def test_matches_klassi(self):
         for las, charge in product((las_1d, las_2d, las_n2), (1, -1)):
@@ -322,6 +332,64 @@ class KnownValues(unittest.TestCase):
         actual.kernel()
         self.check_same(actual, expected)
         np.testing.assert_allclose(actual.spin_multiplicity, 4, atol=1e-9)
+
+    def check_roots(self, las, nroots, **options):
+        single = mcscf.KLASSITransSymm(las, **options)
+        single.kernel()
+        expected = mcscf.KLASSI(las, trans_symm=True, nroots=nroots, **options)
+        expected.kernel()
+        actual = mcscf.KLASSITransSymm(las, nroots=nroots, **options)
+        with full_tensor_blocked():
+            actual.kernel()
+        self.check_same(actual, expected)
+        self.assertEqual(len(actual.e_tot), nroots * las.nkpts)
+        for one, many in zip(single.kernel_kpts(), actual.k_results):
+            self.assertEqual(len(many["e_tot"]), nroots)
+            self.assertLess(many["e_tot"][0], one["e_tot"][0] + 1e-9)
+
+    def test_roots_h2(self):
+        for las, charge in product((las_1d, las_2d), (1, -1)):
+            with self.subTest(kmesh=las.kmesh, charge=charge):
+                self.check_roots(las, 2, charge=charge)
+
+    def test_roots_n2_hole(self):
+        self.check_roots(las_n2, 3, charge=1)
+
+    def test_roots_n2_electron(self):
+        self.check_roots(las_n2, 4, charge=-1)
+
+    def test_roots_match_independent_cells(self):
+        for charge in (1, -1):
+            expected = mcscf.KLASSI(las_1d, charge=charge, nroots=2)
+            expected.kernel()
+            actual = mcscf.KLASSITransSymm(las_1d, charge=charge, nroots=2)
+            actual.verbose = 5  # also checks every element without translation
+            actual.stdout = io.StringIO()
+            actual.kernel()
+            np.testing.assert_allclose(actual.e_tot, expected.e_tot, atol=1e-8, rtol=0)
+            np.testing.assert_allclose(actual.s2, expected.s2, atol=1e-8, rtol=0)
+            for a, b in zip(actual.kernel_kpts(), expected.kernel_kpts()):
+                np.testing.assert_allclose(a["e_tot"], b["e_tot"], atol=1e-8, rtol=0)
+
+    def test_local_roots(self):
+        lsi = mcscf.KLASSITransSymm(las_n2, nroots=4)
+        lsi.kernel()
+        nk = las_n2.nkpts
+        vectors = np.array([lsi.ci[0][root * nk].ravel() for root in range(4)])
+        np.testing.assert_allclose(vectors.conj() @ vectors.T, np.eye(4), atol=1e-9)
+        reference = lsi.charged_states[0]
+        self.assertAlmostEqual(abs(np.vdot(vectors[0], reference.ci[0][0])), 1, 6)
+        diagonal = lsi.ham.diagonal().real.reshape(4, nk)
+        self.assertAlmostEqual(diagonal[0, 0] / nk, reference.e_tot.real, 9)
+        self.assertTrue(np.all(np.diff(diagonal[:, 0]) > -1e-9))
+        # Roots on the same cell do not couple.
+        np.testing.assert_allclose(
+            lsi.ham[::nk, ::nk], np.diag(diagonal[:, 0]), atol=2e-5)
+        with self.assertRaisesRegex(ValueError, "CSFs"):
+            mcscf.KLASSITransSymm(las_1d, nroots=3).kernel()
+        for nroots in (0, 1.5, True):
+            with self.assertRaisesRegex(ValueError, "nroots"):
+                mcscf.KLASSITransSymm(las_1d, nroots=nroots)
 
     def test_unsupported(self):
         with self.assertRaisesRegex(ValueError, "trans_symm=True"):

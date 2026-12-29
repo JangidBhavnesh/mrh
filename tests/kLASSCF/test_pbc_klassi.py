@@ -391,6 +391,51 @@ class ChargedReferenceTests(unittest.TestCase):
         lsi.kernel()
         self.assertIsNone(lsi.k_results)
 
+    def test_several_local_roots_match_complex_fci(self):
+        """Energies, 1-RDMs and spins of two roots per cell from full CI vectors."""
+        h0, h1, h2 = klassi.ham_2q(self.las)
+        for symmetry in (False, True):
+            for charge in (1, -1):
+                with self.subTest(trans_symm=symmetry, charge=charge):
+                    lsi = mcscf.KLASSI(self.las, charge=charge, trans_symm=symmetry, nroots=2)
+                    lsi.kernel()
+                    self.assertEqual(len(lsi.e_tot), 6)
+                    np.testing.assert_allclose(lsi.ovlp, np.eye(6), atol=1e-9)
+                    norb = sum(lsi.ncas_sub)
+                    nelec = tuple(lsi.nelec_frs[:, 0].sum(axis=0))
+                    for block in lsi.kernel_kpts():
+                        self.assertEqual(len(block["e_tot"]), 2)
+                        for root in range(2):
+                            ci = self._explicit_ci(lsi, block["si"][:, root])
+                            dm1s, (aa, ab, bb) = direct_spin1_cplx.make_rdm12s(ci, norb, nelec)
+                            np.testing.assert_allclose(
+                                lsi.make_rdm1s(root, si=block["si"]), dm1s, atol=1e-9)
+                            dm2 = aa + ab + ab.transpose(2, 3, 0, 1) + bb
+                            energy = (h0 + np.einsum("pq,qp", h1, sum(dm1s))
+                                      + .5 * np.einsum("pqrs,pqrs", h2, dm2))
+                            np.testing.assert_allclose(
+                                energy, block["e_tot_supercell"][root], atol=1e-9, rtol=0)
+
+    def test_total_spin_of_several_local_roots(self):
+        source = mcscf.KLASCI(self.las._scf, 2, (1, 1), spin_mult=3, kmesh=(3, 1, 1))
+        source.mo_coeff = self.las.mo_coeff.copy()
+        for symmetry in (False, True):
+            lsi = mcscf.KLASSI(source, charge=1, trans_symm=symmetry, nroots=2)
+            lsi.kernel()
+            vectors = explicit_products(lsi.ci, lsi.ncas_sub, lsi.nelec_frs)
+            nelec = tuple(lsi.nelec_frs[:, 0].sum(axis=0))
+            for root in range(6):
+                full_ci = sum(c * v for c, v in zip(lsi.si[:, root], vectors))
+                s2, _ = spin_op.spin_square0(full_ci, 6, nelec)
+                self.assertAlmostEqual(lsi.s2[root], s2, places=9)
+
+    def test_invalid_number_of_roots(self):
+        for nroots in (0, -1, 1.5, True):
+            with self.assertRaisesRegex(ValueError, "nroots"):
+                mcscf.KLASSI(self.las, nroots=nroots)
+        with self.assertRaisesRegex(ValueError, "CSFs"):
+            mcscf.KLASSI(self.las, trans_symm=True, nroots=3).kernel()
+
     def test_total_spin_with_magnetic_fragments(self):
         source = mcscf.KLASCI(self.las._scf, 2, (1, 1), spin_mult=3, kmesh=(3, 1, 1))
         source.mo_coeff = self.las.mo_coeff.copy()
