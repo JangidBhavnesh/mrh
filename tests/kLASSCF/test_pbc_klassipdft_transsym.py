@@ -26,6 +26,7 @@ from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 # Test-4: A kLASSCF(trans_sym=True) reference can be used directly.
 # Test-5: Wrong inputs, fully translated functionals, and different exchange and
 #         correlation hybrid fractions raise clear errors.
+# Test-6: Tests 1 and 2 also hold for several local roots per cell.
 
 chain = sheet = n2 = None
 
@@ -119,12 +120,24 @@ class KnownValues(unittest.TestCase):
                                        atol=1e-9, rtol=0, err_msg=name)
 
     def test_densities(self):
-        for las, charge in ((chain, 1), (sheet, -1), (n2, 1), (n2, -1)):
+        self.check_densities(((chain, 1), (sheet, -1), (n2, 1), (n2, -1)))
+
+    def test_densities_roots_h2(self):
+        self.check_densities(((chain, 1), (sheet, -1)), nroots=2)
+
+    def test_densities_roots_n2(self):
+        self.check_densities(((n2, 1),), nroots=3)
+
+    def check_densities(self, systems, nroots=1):
+        for las, charge in systems:
             nk, n = las.nkpts, las.ncas
-            full = mcscf.KLASSI(las, charge=charge, trans_symm=True)
-            lsi = mcscf.KLASSITransSymm(las, charge=charge)
+            full = mcscf.KLASSI(las, charge=charge, trans_symm=True, nroots=nroots)
+            lsi = mcscf.KLASSITransSymm(las, charge=charge, nroots=nroots)
             full.kernel()
             lsi.kernel()
+            # Use the same phases of the local roots in both calculations.
+            lsi.ci = full.ci
+            lsi.ham, lsi.ovlp = full.ham, full.ovlp
             blocks = lsi.kernel_kpts()
             si = np.concatenate([block["si"] for block in blocks], axis=1)
             states = MomentumStates(lsi, si)
@@ -135,7 +148,7 @@ class KnownValues(unittest.TestCase):
             orbitals = sum(ao[k] @ active[k] @ phase[k] for k in range(nk)) / np.sqrt(nk)
             casdm1s = states.make_casdm1s_kpts()
             density = states.ontop_density(orbitals.reshape(-1, nk, n))
-            for state in range(nk):
+            for state in range(nk * nroots):
                 dm1s = full.make_rdm1s(state, si=si)
                 expected = np.einsum("kap,spq,kbq->skab", phase, dm1s, phase.conj())
                 np.testing.assert_allclose(casdm1s[state], expected, atol=1e-9, rtol=0)
@@ -156,6 +169,20 @@ class KnownValues(unittest.TestCase):
                 expected, actual = run_pair(las, functional, **options)
                 self.check_energies(expected, actual)
                 self.assertEqual(len(actual.e_tot), las.nkpts)
+
+    def check_roots(self, las, functional, nroots, **options):
+        expected, actual = run_pair(las, functional, nroots=nroots, **options)
+        self.check_energies(expected, actual)
+        self.assertEqual(len(actual.e_tot), nroots * las.nkpts)
+
+    def test_energies_roots_chain(self):
+        self.check_roots(chain, "tPBE", 2, charge=-1)
+
+    def test_energies_roots_sheet(self):
+        self.check_roots(sheet, "tPBE0", 2, charge=1)
+
+    def test_energies_roots_n2(self):
+        self.check_roots(n2, "tPBE0", 3, charge=1)
 
     def test_momentum_selection(self):
         expected, actual = run_pair(chain, charge=1)
