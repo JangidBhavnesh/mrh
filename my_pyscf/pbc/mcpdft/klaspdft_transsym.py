@@ -18,7 +18,10 @@ Only translated functionals are supported: fully translated ones need the gradie
 of the on-top pair density.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+from pyscf import lib
 
 from mrh.my_pyscf.pbc.mcpdft import _dms
 from mrh.my_pyscf.pbc.mcpdft.klaspdft import _kLASPDFT
@@ -29,6 +32,9 @@ from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import (
 from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 
 # Author: Bhavnesh Jangid
+
+# Largest number of grid points treated by one thread at a time
+GRID_BLOCK = 512
 
 
 def get_cell_phases(las, mo_active):
@@ -60,8 +66,22 @@ def energy_ot(ot, states, mo_active, casdm1s_kpts, dm1s, max_memory):
     nkpts, nao, n = mo_active.shape
     evaluators = [[ni._gen_rho_evaluator(ot.cell, dm, 1, False)[0] for dm in spins]
                   for spins in dm1s]
-    # Products of two orbitals on a grid point: nk*n*n complex numbers
-    rows = max(1, min(4096, int(.25e6 * max_memory / (32 * nkpts * n**2))))
+    nthreads = lib.num_threads()
+    # A few arrays with nk*n*n numbers per grid point in every thread. Small blocks
+    # also stay in the processor cache.
+    rows = int(.25e6 * max_memory / (64 * nkpts * n**2 * nthreads))
+    rows = max(1, min(GRID_BLOCK, rows))
+
+    def active_densities(bloch):
+        """Pair densities and spin densities of the active electrons on some points."""
+        wannier = np.einsum('kgp,kf->gfp', bloch, states.phase,
+                            optimize=True) / np.sqrt(nkpts)
+        # (nk, nstates*2, ngrids, n) for all states at once
+        half = bloch[:, None] @ dm_active
+        spin_density = np.einsum('ksgq,kgq->sg', half, bloch.conj()).real / nkpts
+        return states.ontop_density(wannier), spin_density.reshape(states.nstates, 2, -1)
+
+    dm_active = np.asarray(casdm1s_kpts).reshape(-1, nkpts, n, n).swapaxes(0, 1)
     for ao_k1, ao_k2, mask, weight, _ in ni.block_loop(
             ot.cell, ot.grids, nao, deriv=ot.dens_deriv, kpts=np.asarray(ot.kpts),
             max_memory=max_memory):
@@ -69,19 +89,18 @@ def energy_ot(ot, states, mo_active, casdm1s_kpts, dm1s, max_memory):
         if ao.ndim == 4:
             ao = ao[:, 0]
         bloch = np.stack([ao[k] @ mo_active[k] for k in range(nkpts)])
-        pair_density = np.empty((states.nstates, len(weight)))
-        for start in range(0, len(weight), rows):
-            points = slice(start, start + rows)
-            wannier = np.einsum('kgp,kf->gfp', bloch[:, points], states.phase,
-                                optimize=True) / np.sqrt(nkpts)
-            pair_density[:, points] = states.ontop_density(wannier)
+        blocks = [bloch[:, start:start + rows] for start in range(0, len(weight), rows)]
+        if nthreads > 1 and len(blocks) > 1:
+            with ThreadPoolExecutor(min(nthreads, len(blocks))) as pool:
+                parts = list(pool.map(active_densities, blocks))
+        else:
+            parts = [active_densities(block) for block in blocks]
+        pair_density, spin_density = (np.concatenate(part, axis=-1) for part in zip(*parts))
         for state, make_rho in enumerate(evaluators):
             rho = np.asarray([make(0, ao_k1, mask, ot.xctype).real for make in make_rho])
             density = rho[:, 0] if rho.ndim == 3 else rho
             # Active density of each spin, as part of the total density
-            spin_active = np.asarray([
-                np.einsum('kgp,kpq,kgq->g', bloch, dm, bloch.conj(), optimize=True).real
-                for dm in casdm1s_kpts[state]]) / nkpts
+            spin_active = spin_density[state]
             # Core electrons are uncorrelated: only active pairs differ from
             # the product of the spin densities.
             pi = density[0] * density[1] - spin_active[0] * spin_active[1]

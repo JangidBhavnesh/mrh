@@ -41,6 +41,72 @@ from mrh.my_pyscf.pbc.util.transym import TranslationSymm
 # Author: Bhavnesh Jangid
 
 
+class _UniqueTensors:
+    """List of arrays in which equal arrays are stored once."""
+
+    def __init__(self):
+        self.values, self._index = [], {}
+
+    def add(self, tensor):
+        """Return the position of the tensor in values."""
+        key = np.ascontiguousarray(tensor).tobytes()
+        if key not in self._index:
+            self._index[key] = len(self.values)
+            self.values.append(tensor)
+        return self._index[key]
+
+    def add_rows(self, tensors):
+        """Add every nonzero tensor of one cell; return pairs (cell, position)."""
+        return tuple((f, self.add(tensor)) for f, tensor in enumerate(tensors) if tensor.any())
+
+    def stack(self, npair):
+        """All tensors in the basis of _pair_products, shape (npair, number)."""
+        if not self.values:
+            return np.zeros((npair, 0), dtype=complex)
+        return _real_pairs(np.stack([v.ravel() for v in self.values], axis=1))
+
+
+def _pair_products(orbitals):
+    """Products conj(phi_p) phi_q as n*n real numbers, shape (..., n*n).
+
+    The diagonal and the upper triangle of an n x n matrix contain the real parts, for
+    p <= q, and the lower triangle the imaginary parts, for (q, p) with p < q.
+    """
+    n = orbitals.shape[-1]
+    real, imag = orbitals.real, orbitals.imag
+    p, q = np.triu_indices(n)
+    s, r = np.tril_indices(n, -1)
+    result = np.empty(orbitals.shape[:-1] + (n, n))
+    result[..., p, q] = real[..., p] * real[..., q] + imag[..., p] * imag[..., q]
+    result[..., s, r] = real[..., r] * imag[..., s] - imag[..., r] * real[..., s]
+    return result.reshape(orbitals.shape[:-1] + (n * n,))
+
+
+def _real_pairs(tensor):
+    """Transform the first axis, a pair (p, q), to the basis of _pair_products."""
+    n = int(round(np.sqrt(len(tensor))))
+    tensor = np.asarray(tensor).reshape(n, n, -1)
+    swapped = tensor.swapaxes(0, 1)
+    upper, lower = tensor + swapped, 1j * (swapped - tensor)
+    result = np.where(np.triu(np.ones((n, n)), 1)[:, :, None] > 0, upper, lower)
+    result[np.arange(n), np.arange(n)] = tensor[np.arange(n), np.arange(n)]
+    return result.reshape(n * n, -1)
+
+
+def _real_product(pairs, tensor):
+    """pairs @ tensor for real pairs and a complex tensor."""
+    flat = pairs.reshape(-1, pairs.shape[-1])
+    result = np.empty((len(flat), tensor.shape[1]), dtype=complex)
+    result.real = flat @ np.ascontiguousarray(tensor.real)
+    result.imag = flat @ np.ascontiguousarray(tensor.imag)
+    return result.reshape(pairs.shape[:-1] + (-1,))
+
+
+def _weighted_sum(values, weights):
+    """Real part of sum_t weights[t, state] values[t, grid], shape (nstates, ngrids)."""
+    return weights.real.T @ values.real - weights.imag.T @ values.imag
+
+
 class MomentumStates:
     """Densities and on-top pair densities of momentum states of KLASSITransSymm.
 
@@ -76,6 +142,7 @@ class MomentumStates:
                 'cs,cs->s', si[i].conj(), si[j][self.moved[d]]))
         active = np.asarray(lsi.mo_coeff)[:, :, las.ncore:las.ncore + ncas]
         self.phase = get_cell_phases(las, active)
+        self._collect_tensors()
 
     def make_casdm1s_kpts(self):
         """Return active 1-RDMs <q^+ p>, shape (nstates, 2, nk, n, n)."""
@@ -94,66 +161,131 @@ class MomentumStates:
             dm1s += .5 * (block + block.conj().swapaxes(-1, -2))
         return dm1s.swapaxes(-1, -2)
 
+    def _collect_tensors(self):
+        """Sort the tensors for ontop_density, keeping equal ones only once.
+
+        Tensors of a hop belong to one charged cell, so they depend on one of the two
+        local roots, and those of the uncharged cells are the same for all roots.
+        """
+        npair = self.ncas**2
+        self._hops, self._hop_weights = [], []
+        same, same_weights = [], []
+        hops = {}
+        for transition, weight in zip(self.transitions, self.weights):
+            if transition.d == 0:
+                same.append(transition)
+                same_weights.append(weight)
+            elif transition.spin is not None:
+                hops.setdefault(transition.d, []).append((transition, weight))
+
+        # No electron moves: densities of every cell and one-cell pair densities
+        columns, pair_tensors, terms = _UniqueTensors(), [], []
+        for transition in same:
+            dm1s = transition.dm1s.reshape(2, self.nkpts, npair)
+            local = transition.dm2ab.sum(axis=0).reshape(npair, npair)
+            others = None
+            if transition.spectators is None:
+                # Replace the product of densities within one cell by the exact pair
+                # term. It is summed over cells first: every cell is visited anyway.
+                local = local - dm1s[0].T @ dm1s[1]
+            else:
+                # Different roots: one electron on the charged cell, the other
+                # elsewhere, or both on the charged cell
+                others = [columns.add_rows(dm) for dm in transition.spectators]
+            terms.append(([columns.add_rows(dm) for dm in transition.dm1s], others))
+            pair_tensors.append(_real_pairs(_real_pairs(local).T))
+        self._same = (columns.stack(npair), pair_tensors, terms)
+        self._same_weights = np.array(same_weights)
+
+        for group in hops.values():
+            density, create, destroy = (_UniqueTensors() for _ in range(3))
+            terms = [(density.add_rows(t.dm1),
+                      create.add(np.concatenate([t.create[None], t.create3.reshape(npair, -1)])),
+                      destroy.add(np.concatenate([t.destroy[None], t.destroy3.reshape(npair, -1)])))
+                     for t, _ in group]
+            self._hops.append((
+                self.moved[:, group[0][0].x], self.moved[:, group[0][0].y],
+                density.stack(npair),
+                *[(np.array([v[0] for v in side.values]),
+                   np.concatenate([_real_pairs(v[1:]) for v in side.values], axis=1))
+                  for side in (create, destroy)], terms))
+            self._hop_weights.append(np.array([weight for _, weight in group]))
+
     def ontop_density(self, orbitals):
         """Active part of Pi(r) for all states, shape (nstates, ngrids).
 
-        orbitals has shape (ngrids, nk, n): Wannier orbitals of every cell.
+        orbitals has shape (ngrids, nk, n): Wannier orbitals of every cell. It can be
+        called from several threads.
         """
         ngrids, nkpts, n = orbitals.shape
         conj = orbitals.conj()
-        # The first index pair of every tensor is a^+ a on one cell.
-        pairs = (conj[:, :, :, None] * orbitals[:, :, None, :]).reshape(ngrids, nkpts, n*n)
-        result = np.zeros((self.nstates, ngrids))
-        for transition, weight in zip(self.transitions, self.weights):
-            if transition.d == 0:
-                density = self._diagonal(transition, pairs)
-            elif transition.spin is not None:
-                density = self._hopping(transition, pairs, conj, orbitals)
-            else:
-                continue
-            result += np.multiply.outer(weight, density).real
+        # The first index pair of every tensor is a^+ a on one cell. These pairs are
+        # Hermitian matrices, stored as n*n real numbers.
+        pairs = _pair_products(orbitals)
+        result = _weighted_sum(self._same_cells(pairs), self._same_weights)
+        for hop, weights in zip(self._hops, self._hop_weights):
+            result += _weighted_sum(self._hopping(hop, pairs, conj, orbitals), weights)
         return result
 
-    def _cell_densities(self, dm1, pairs):
-        """sum_f of dm1[f] placed on cell f, for all lattice vectors of the state."""
-        ngrids, nkpts, npair = pairs.shape
-        moved = np.empty((nkpts, npair, nkpts), dtype=complex)
-        for c in range(nkpts):
-            moved[self.moved[c], :, c] = dm1.reshape(nkpts, npair)
-        return pairs.reshape(ngrids, -1) @ moved.reshape(-1, nkpts)
+    def _cell_density(self, rows, values):
+        """sum_f of the 1-RDM of cell f placed on f, for all lattice vectors of the state.
 
-    def _diagonal(self, transition, pairs):
-        npair = self.ncas**2
-        alpha, beta = (self._cell_densities(dm1, pairs) for dm1 in transition.dm1s)
-        if transition.spectators is not None:
-            # Different roots: one electron on the charged cell, the other elsewhere,
-            # or both on the charged cell
-            others = [self._cell_densities(dm1, pairs) for dm1 in transition.spectators]
-            local = transition.dm2ab.sum(axis=0).reshape(npair, npair)
-            return (np.einsum('gc,gc->g', alpha, others[1])
-                    + np.einsum('gc,gc->g', others[0], beta)
-                    + np.einsum('gfp,gfp->g', pairs @ local, pairs))
-        # Replace the product of densities within one cell by the exact pair term.
-        # It is summed over cells first, because every cell is visited anyway.
-        dm1a, dm1b = transition.dm1s.reshape(2, self.nkpts, npair)
-        local = transition.dm2ab.sum(axis=0).reshape(npair, npair)
-        local = local - dm1a.T @ dm1b
-        return (np.einsum('gc,gc->g', alpha, beta)
-                + np.einsum('gfp,gfp->g', pairs @ local, pairs))
+        rows has the cells f and positions in the last axis of values, the densities
+        (ngrids, nk, number of 1-RDMs) of every 1-RDM on every cell.
+        """
+        density = np.zeros(values.shape[:2], dtype=complex)
+        for f, column in rows:
+            density += values[:, self.moved[:, f], column]
+        return density
 
-    def _hopping(self, transition, pairs, conj, orbitals):
-        x, y = self.moved[:, transition.x], self.moved[:, transition.y]
-        create = (conj @ transition.create)[:, x]
-        destroy = (orbitals @ transition.destroy)[:, y]
-        density = self._cell_densities(transition.dm1, pairs)
-        result = np.einsum('gc,gc,gc->g', create, density, destroy)
-        npair = self.ncas**2
-        create3 = pairs @ transition.create3.reshape(npair, -1)
-        create3 = np.einsum('gfp,gfp->gf', create3, conj)[:, x]
-        destroy3 = pairs @ transition.destroy3.reshape(npair, -1)
-        destroy3 = np.einsum('gfp,gfp->gf', destroy3, orbitals)[:, y]
-        return (result + np.einsum('gc,gc->g', create3, destroy)
-                + np.einsum('gc,gc->g', create, destroy3))
+    def _same_cells(self, pairs):
+        """Q_ij,0(r) for all pairs of roots, without the weights."""
+        columns, pair_tensors, terms = self._same
+        densities = _real_product(pairs, columns)
+        cache = {}
+
+        def density(rows):
+            if rows not in cache:
+                cache[rows] = self._cell_density(rows, densities)
+            return cache[rows]
+
+        flat = pairs.reshape(-1, pairs.shape[-1])
+        values = []
+        for (dm1s, others), tensor in zip(terms, pair_tensors):
+            alpha, beta = (density(rows) for rows in dm1s)
+            if others is None:
+                value = np.einsum('gc,gc->g', alpha, beta)
+            else:
+                value = (np.einsum('gc,gc->g', alpha, density(others[1]))
+                         + np.einsum('gc,gc->g', density(others[0]), beta))
+            # The imaginary part vanishes for equal roots: its weight is real.
+            local = np.einsum('xp,xp->x', flat @ tensor.real, flat)
+            if others is not None:
+                local = local + 1j * np.einsum('xp,xp->x', flat @ tensor.imag, flat)
+            values.append(value + local.reshape(pairs.shape[:2]).sum(axis=1))
+        return np.array(values)
+
+    def _hopping(self, hop, pairs, conj, orbitals):
+        """Q_ij,d(r) of one distance d for all pairs of roots, without the weights."""
+        x, y, columns, (create, create3), (destroy, destroy3), terms = hop
+        ngrids, nkpts, n = orbitals.shape
+        densities = _real_product(pairs, columns)
+        densities = {rows: self._cell_density(rows, densities) for rows, _, _ in terms}
+
+        def on_cells(tensor, tensor3, orbital, cells):
+            one = orbital @ tensor.T
+            three = _real_product(pairs, tensor3).reshape(ngrids, nkpts, -1, n)
+            three = np.einsum('gfip,gfp->gfi', three, orbital)
+            return one[:, cells], three[:, cells]
+
+        c1, c3 = on_cells(create, create3, conj, x)
+        d1, d3 = on_cells(destroy, destroy3, orbitals, y)
+        values = []
+        for rows, i, j in terms:
+            values.append(
+                np.einsum('gc,gc->g', c1[:, :, i], densities[rows] * d1[:, :, j] + d3[:, :, j])
+                + np.einsum('gc,gc->g', c3[:, :, i], d1[:, :, j]))
+        return np.array(values)
 
 
 class kLASSIPDFTTransSymm(kLASSIPDFT):
