@@ -9,9 +9,11 @@ On-top pair density
     two charged products it is a sum of products of one-cell tensors, given by
     klassi_transsym.CellTransition. The state has a definite momentum, so
 
-        Pi_K(r) = sum_d w_K(d) Q_d(r),    Q_d(r) = sum_c <c|Pi(r)|c + d>
+        Pi_K(r) = sum_ijd w_K,ij(d) Q_ij,d(r)
+        Q_ij,d(r) = sum_c <i,c|Pi(r)|j,c + d>
 
-    and Q_d is the same for all momenta. One pass over the grid gives the on-top
+    where i and j are local roots of the charged cell, and Q is the same for all
+    momenta. One pass over the grid gives the on-top
     energies of the whole band structure.
 
 Hybrid functionals
@@ -57,14 +59,20 @@ class MomentumStates:
         self.moved = np.array([[ts.R_to_i[ts.mod_index(f + c)] for f in cells]
                                for c in cells])
         inverse = np.array([ts.R_to_i[ts.mod_index(-c)] for c in cells])
-        # <0|O|-d> gives the complex conjugate of <0|O|d> after summing over cells.
-        distances = [d for d in range(nkpts) if d <= inverse[d]]
-        self.transitions = [CellTransition(lsi, d) for d in distances]
-        # Real part only: weights are doubled if -d is a different cell.
-        double = np.array([1. if d == inverse[d] else 2. for d in distances])
-        self.weights = np.stack([
-            np.einsum('cs,cs->s', si.conj(), si[self.moved[d]])
-            for d in distances]) * double[:, None] / nkpts
+        # Products are ordered by local root and then by cell.
+        si = si.reshape(-1, nkpts, self.nstates)
+        nroots = len(si)
+        # <j,0|O|i,-d> gives the complex conjugate of <i,0|O|j,d> after summing over
+        # cells. Real part only: weights are doubled if these two are different.
+        self.transitions, self.weights = [], []
+        for d, i, j in np.ndindex(nkpts, nroots, nroots):
+            reverse = (inverse[d], j, i)
+            if (d, i, j) > reverse:
+                continue
+            double = 1. if (d, i, j) == reverse else 2.
+            self.transitions.append(CellTransition(lsi, d, i, j))
+            self.weights.append(double / nkpts * np.einsum(
+                'cs,cs->s', si[i].conj(), si[j][self.moved[d]]))
         active = np.asarray(lsi.mo_coeff)[:, :, las.ncore:las.ncore + ncas]
         self.phase = get_cell_phases(las, active)
 
@@ -116,6 +124,14 @@ class MomentumStates:
     def _diagonal(self, transition, pairs):
         npair = self.ncas**2
         alpha, beta = (self._cell_densities(dm1, pairs) for dm1 in transition.dm1s)
+        if transition.spectators is not None:
+            # Different roots: one electron on the charged cell, the other elsewhere,
+            # or both on the charged cell
+            others = [self._cell_densities(dm1, pairs) for dm1 in transition.spectators]
+            local = transition.dm2ab.sum(axis=0).reshape(npair, npair)
+            return (np.einsum('gc,gc->g', alpha, others[1])
+                    + np.einsum('gc,gc->g', others[0], beta)
+                    + np.einsum('gfp,gfp->g', pairs @ local, pairs))
         # Replace the product of densities within one cell by the exact pair term.
         # It is summed over cells first, because every cell is visited anyway.
         dm1a, dm1b = transition.dm1s.reshape(2, self.nkpts, npair)
