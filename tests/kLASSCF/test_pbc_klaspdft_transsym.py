@@ -117,12 +117,7 @@ def full_tensors_blocked():
 def full_energies(las, functional):
     """Total and on-top energies from the original route."""
     pdft = mcpdft.KLASCI(las, functional, grids_level=0)
-    casdm1s, casdm2 = klaspdft_helper.make_one_casdm12_klas(las)
-    # casdm1s is <p^+ q>, but the k-point code expects <q^+ p>. This only matters
-    # for a complex 1-RDM.
-    rdms = dict(casdm1s=casdm1s.swapaxes(-1, -2), casdm2=casdm2)
-    e_ot = pdft.energy_dft(**rdms)
-    return pdft.energy_mcwfn(**rdms).real + e_ot, e_ot
+    return pdft.kernel()[:2]
 
 
 class KnownValues(unittest.TestCase):
@@ -159,11 +154,12 @@ class KnownValues(unittest.TestCase):
                 self.assertAlmostEqual(pdft.e_mcscf, new.e_tot, 12)
 
     def test_wave_function_energy(self):
-        for _, new in (chain, sheet, n2):
-            pdft = mcpdft.KLASSCF(new, "tPBE", grids_level=0)
-            with patch.object(pdft.otfnal._numint, "rsh_and_hybrid_coeff",
-                              return_value=(0, 0, (1, 1))):
-                self.assertAlmostEqual(pdft.energy_mcwfn(), new.e_tot, 9)
+        for old, new in (chain, sheet, n2):
+            for pdft in (mcpdft.KLASCI(old, "tPBE", grids_level=0),
+                         mcpdft.KLASSCF(new, "tPBE", grids_level=0)):
+                with patch.object(pdft.otfnal._numint, "rsh_and_hybrid_coeff",
+                                  return_value=(0, 0, (1, 1))):
+                    self.assertAlmostEqual(pdft.energy_mcwfn(), new.e_tot, 9)
 
     def test_active_rotation(self):
         """The orbitals and the CI vector are rotated by re-solving for the CI."""

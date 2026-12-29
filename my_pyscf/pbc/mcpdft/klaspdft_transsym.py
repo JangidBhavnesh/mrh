@@ -96,7 +96,7 @@ def energy_ot(ot, states, mo_active, casdm1s_kpts, dm1s, max_memory):
 class NeutralState:
     """On-top pair density of a product of equal cells.
 
-    casdm1s and casdm2 are the RDMs of one cell; phase comes from get_cell_phases.
+    casdm1s <p^+ q> and casdm2 are the RDMs of one cell; phase comes from get_cell_phases.
     """
 
     nstates = 1
@@ -129,9 +129,9 @@ class _kLASPDFTTransSymm(_kLASPDFT):
     get_h2frag = PBCLASSCFTransSymm.get_h2frag
 
     def make_one_casdm1s(self, ci=None, state=0):
-        """Spin-separated 1-RDM <p^+ q> of one cell, (2, ncas, ncas)."""
+        """Spin-separated 1-RDM <q^+ p> of one cell, (2, ncas, ncas)."""
         self._check_state(state)
-        return self.make_ref_casdm12(ci)[0]
+        return self.make_ref_casdm12(ci)[0].swapaxes(-1, -2)
 
     def make_one_casdm2(self, ci=None, state=0):
         """Spin-summed 2-RDM of one cell, (ncas,)*4."""
@@ -149,8 +149,7 @@ class _kLASPDFTTransSymm(_kLASPDFT):
             casdm1s = self.make_one_casdm1s(ci, state=state)
         if casdm2 is None:
             casdm2 = self.make_one_casdm2(ci, state=state)
-        # The k-point code uses <q^+ p>.
-        casdm1s_kpts = np.repeat(casdm1s.swapaxes(-1, -2)[:, None], self.nkpts, axis=1)
+        casdm1s_kpts = np.repeat(casdm1s[:, None], self.nkpts, axis=1)
         return mo_coeff, casdm1s, casdm2, casdm1s_kpts
 
     def get_cumulant_energy(self, casdm1s, casdm2, cascm2_kpts, mo_coeff, h2eff=None):
@@ -160,7 +159,8 @@ class _kLASPDFTTransSymm(_kLASPDFT):
         """
         if h2eff is None:
             h2eff = self.get_h2frag(mo_coeff)
-        return .5 * np.tensordot(h2eff, fragment_cumulant(casdm1s, casdm2), axes=4)
+        cascm2 = fragment_cumulant(casdm1s.swapaxes(-1, -2), casdm2)
+        return .5 * np.tensordot(h2eff, cascm2, axes=4)
 
     def energy_mcwfn(self, mo_coeff=None, ci=None, ot=None, state=0,
                      casdm1s=None, casdm2=None, verbose=None):
@@ -181,5 +181,6 @@ class _kLASPDFTTransSymm(_kLASPDFT):
             mo_coeff, ci, state, casdm1s, casdm2)
         dm1s = np.asarray(_dms.casdm1s_kpts_to_dm1s(self, casdm1s_kpts, mo_coeff, self.ncore))
         active = mo_coeff[:, :, self.ncore:self.ncore + self.ncas]
-        states = NeutralState(casdm1s, casdm2, get_cell_phases(self, active))
+        states = NeutralState(casdm1s.swapaxes(-1, -2), casdm2,
+                              get_cell_phases(self, active))
         return energy_ot(ot, states, active, casdm1s_kpts[None], dm1s[None], max_memory)[0]
