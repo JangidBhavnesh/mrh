@@ -15,6 +15,7 @@ from pyscf.fci import addons, cistring
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCINoSymm, kLASCI
 from mrh.my_pyscf.pbc.mcscf import klassi_trans
+from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 
 
 def _apply_local(ci, norb, nelec, spin, create, orbital):
@@ -162,6 +163,52 @@ def make_charged_states(las, charge, mo_coeff=None, charged_spin=None,
     return states
 
 
+def solve_local_roots(state, nroots, ecore, h1, h2):
+    """Lowest CI roots of the charged cell in the field of the other cells.
+
+    state is a converged charged k-LASCI object; ecore, h1 and h2 are its
+    active-space integrals. The CI vectors of the other cells stay frozen, so the
+    roots are orthonormal and give an orthonormal set of product states.
+    Returns (energies, vectors), with full-supercell energies of the products and
+    vectors of shape (nroots, na, nb).
+    """
+    cell = int(state.ref_cell)
+    nelec = state.get_nelec_frs()[:, 0]
+    norb, ne = int(state.ncas_sub[cell]), tuple(int(n) for n in nelec[cell])
+    solver_cls = getattr(state, '_product_solver_cls', ImpureProductStateFCISolver)
+    product_solver = solver_cls(
+        [box.fcisolvers[0] for box in state.fciboxes],
+        lweights=[[1.]] * state.nfrags, stdout=state.stdout)
+    ci = [np.asarray(c[0])[None] for c in state.ci]
+    h1eff, h0eff, _ = product_solver.project_hfrag(
+        h1, h2, ci, state.ncas_sub, nelec, ecore=ecore)
+    h1eff, h0eff = h1eff[cell], np.real(h0eff[cell])
+    frag = slice(cell * norb, (cell + 1) * norb)
+    h2frag = h2[frag, frag, frag, frag]
+
+    # A new solver, so that the one of the charged state keeps its single root
+    reference = state.fciboxes[cell].fcisolvers[0]
+    solver = state._init_fcibox(reference.smult, ne).fcisolvers[0]
+    solver.norb, solver.nelec = norb, ne
+    solver.check_transformer_cache()
+    ncsf = solver.transformer.ncsf
+    if nroots > ncsf:
+        raise ValueError(f"nroots={nroots} exceeds the {ncsf} CSFs of the charged cell")
+    solver.nroots = nroots
+    energies, vectors = solver.kernel(h1eff, h2frag, norb, ne, ecore=h0eff)
+    energies = np.atleast_1d(energies).real
+    shape = [cistring.num_strings(norb, n) for n in ne]
+    vectors = np.asarray(vectors, dtype=complex).reshape(nroots, *shape)
+
+    h2e = solver.absorb_h1e(h1eff, h2frag, norb, ne, .5)
+    for root, (energy, vector) in enumerate(zip(energies, vectors)):
+        residual = (np.asarray(solver.contract_2e(h2e, vector, norb, ne)).reshape(shape)
+                    - (energy - h0eff) * vector)
+        if np.max(abs(residual)) > state.conv_tol_grad:
+            raise RuntimeError(f"local CI root {root} of the charged cell did not converge")
+    return energies, vectors
+
+
 def build_hamiltonian(h1, h2, ci, ncas_sub, nelec_frs, ecore=0, *,
                       verbose=lib.logger.WARN, _translation_mesh=None):
     """Build complex H and S from single-root LAS product states.
@@ -263,25 +310,33 @@ def _build_full_matrices(matrix_element, nstates, debug):
 
 
 def _build_translated_matrices(matrix_element, kmesh, nstates, debug):
-    """Build H and S in the gauge |R> = T_R|0> on an unshifted mesh."""
-    if np.prod(kmesh) != nstates:
-        raise ValueError("translation matrix build requires one state per mesh cell")
+    """Build H and S in the gauge |i,R> = T_R|i,0> on an unshifted mesh.
+
+    There may be several states i per cell. State i on cell R has index i*nk + R.
+    """
+    ncell = int(np.prod(kmesh))
+    if not nstates or nstates % ncell:
+        raise ValueError("translation matrix build requires the same number of states "
+                         "on every mesh cell")
+    nroots = nstates // ncell
     cells = np.array(list(np.ndindex(tuple(kmesh))))
     inverse = np.ravel_multi_index(np.mod(-cells, kmesh).T, kmesh)
-    row = np.empty((nstates, 2), dtype=complex)
-    for ket, reverse in enumerate(inverse):
-        if ket > reverse:
+    # row[i, j, R] = <i,0|O|j,R> = <j,0|O|i,-R>*
+    row = np.empty((nroots, nroots, ncell, 2), dtype=complex)
+    for i, j, ket in np.ndindex(nroots, nroots, ncell):
+        pair, reverse = (i, j, ket), (j, i, inverse[ket])
+        if pair > reverse:
             continue
-        value = np.asarray(matrix_element(0, ket))
-        if ket == reverse:
-            row[ket] = value.real
+        value = np.asarray(matrix_element(i * ncell, j * ncell + ket))
+        if pair == reverse:
+            row[pair] = value.real
         else:
-            row[ket], row[reverse] = value, value.conj()
+            row[pair], row[reverse] = value, value.conj()
 
     # Simultaneous translation of bra and ket preserves H and S.
     relative = np.mod(cells[None, :, :] - cells[:, None, :], kmesh)
     indices = np.ravel_multi_index(np.moveaxis(relative, -1, 0), kmesh)
-    ham, ovlp = row[indices].transpose(2, 0, 1).copy()
+    ham, ovlp = row[:, :, indices].transpose(4, 0, 2, 1, 3).reshape(2, nstates, nstates)
     if debug:
         for bra, ket in np.ndindex(nstates, nstates):
             expected = matrix_element(bra, ket)
@@ -358,11 +413,18 @@ class KLASSI(lib.StreamObject):
         charged_spin_mult: Charged-fragment 2S+1, as in KLASCI.
         trans_symm: Solve a single charged product and build H/S by translating
             its matrix elements. DEBUG independently contracts every element.
+        nroots: Number of CI roots of the charged cell used for each cell. The
+            charged k-LASCI is optimized for the lowest root. The other roots are
+            excited CI vectors of the charged cell, with the CI vectors of all
+            other cells frozen. If the highest root is degenerate, include the
+            whole degenerate set; otherwise the result is not unique.
 
     By default kernel() optimizes one charged LAS product for every cell,
     then diagonalizes their full state-interaction matrix. kernel_kpts()
     subsequently checks translation symmetry and solves total-momentum blocks.
-    One local root per fragment and one charged channel are supported initially.
+    One charged spin channel is supported. With nroots > 1, every momentum block
+    has nroots states. Product states are ordered by root and then by cell:
+    root i on cell R has index i*nkpts + R.
 
     Results:
         charged_states: Independently solved KLASCI objects in reference-cell
@@ -383,20 +445,24 @@ class KLASSI(lib.StreamObject):
     screened backend. Momentum blocking currently follows full H/S construction.
     """
 
-    _keys = {'trans_symm', 'charge', 'charged_spin', 'charged_spin_mult', 'mo_coeff',
+    _keys = {'trans_symm', 'nroots', 'charge', 'charged_spin', 'charged_spin_mult', 'mo_coeff',
              'ncas_sub', 'nkpts', 'ref_cells', 'charged_states', 'ci',
              'nelec_frs', 'ham', 'ovlp', 'e_tot', 'e_tot_supercell', 'si',
              's2', 'spin_multiplicity', 'k_results', 'converged'}
 
     def __init__(self, las, charge=1, charged_spin=None, charged_spin_mult=None, *,
-                 trans_symm=False):
+                 trans_symm=False, nroots=1):
         if not isinstance(las, PBCLASCINoSymm):
             raise TypeError("KLASSI requires a neutral kLASCI or kLASSCF object")
         if not isinstance(charge, (int, np.integer)) or charge not in (-1, 1):
             raise ValueError("charged kLASSI requires charge +1 or -1")
         if not isinstance(trans_symm, (bool, np.bool_)):
             raise TypeError("trans_symm must be a boolean")
+        if (not isinstance(nroots, (int, np.integer)) or isinstance(nroots, bool)
+                or nroots < 1):
+            raise ValueError("nroots must be a positive integer")
         self.trans_symm = bool(trans_symm)
+        self.nroots = int(nroots)
         self._las = las
         self.charge = int(charge)
         self.charged_spin = charged_spin
@@ -420,8 +486,44 @@ class KLASSI(lib.StreamObject):
             charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
             trans_symm=self.trans_symm)
 
-    def _build_hamiltonian(self):
-        ecore, h1, h2 = ham_2q(self._las, self.mo_coeff)
+    def _get_integrals(self):
+        """Return (ecore, h1, h2) of the active space."""
+        return ham_2q(self._las, self.mo_coeff)
+
+    def _solve_products(self, integrals):
+        """Return the products and their energies, ordered by root and then by cell.
+
+        Each product is a pair (CI vector of every cell, electron counts).
+        """
+        products, energies = [], []
+        for state in self.charged_states:
+            ci = [np.asarray(c[0]) for c in state.ci]
+            if self.nroots == 1:
+                roots = [(state.e_tot * self.nkpts, ci)]
+            else:
+                e_roots, vectors = solve_local_roots(state, self.nroots, *integrals)
+                lib.logger.info(self, "Local roots of the charged cell %d (Ha/cell): %s",
+                                state.ref_cell, e_roots / self.nkpts)
+                roots = []
+                for energy, vector in zip(e_roots, vectors):
+                    ci_root = list(ci)
+                    ci_root[state.ref_cell] = vector
+                    roots.append((energy, ci_root))
+            if self.trans_symm:
+                rows = []
+                for energy, ci_root in roots:
+                    moved = state.get_translated_states(
+                        copy=False, ci=ci_root, e_tot=energy / self.nkpts)
+                    rows.append([(s.ci, s.nelec) for s in moved])
+                    energies.extend([energy] * len(moved))
+                return [p for row in rows for p in row], np.asarray(energies)
+            nelec = state.get_nelec_frs()[:, 0]
+            products.append([(ci_root, nelec) for _, ci_root in roots])
+            energies.append([energy for energy, _ in roots])
+        # From [cell][root] to [root][cell]
+        return [p for row in zip(*products) for p in row], np.asarray(energies).T.ravel()
+
+    def _build_hamiltonian(self, ecore, h1, h2):
         return build_hamiltonian(
             h1, h2, self.ci, self.ncas_sub, self.nelec_frs, ecore, verbose=self.verbose,
             _translation_mesh=self._las.kmesh if self.trans_symm else None)
@@ -438,17 +540,11 @@ class KLASSI(lib.StreamObject):
         if mo_coeff is not None:
             self.mo_coeff = np.array(mo_coeff, copy=True)
         self.charged_states = self._solve_charged_states()
-        if self.trans_symm:
-            states = self.charged_states[0].get_translated_states(copy=False)
-            self.ci = [list(row) for row in zip(*(state.ci for state in states))]
-            self.nelec_frs = np.stack([state.nelec for state in states], axis=1)
-        else:
-            self.ci = [[state.ci[f][0] for state in self.charged_states]
-                       for f in range(len(self.ncas_sub))]
-            self.nelec_frs = np.stack(
-                [state.get_nelec_frs()[:, 0] for state in self.charged_states], axis=1)
-        self.ham, self.ovlp = self._build_hamiltonian()
-        reference_energies = np.asarray([s.e_tot for s in self.charged_states]) * self.nkpts
+        integrals = self._get_integrals()
+        products, reference_energies = self._solve_products(integrals)
+        self.ci = [list(row) for row in zip(*(ci for ci, _ in products))]
+        self.nelec_frs = np.stack([nelec for _, nelec in products], axis=1)
+        self.ham, self.ovlp = self._build_hamiltonian(*integrals)
         if not np.allclose(np.diag(self.ham), reference_energies, atol=1e-8, rtol=1e-10):
             raise RuntimeError("LASSI diagonal does not reproduce the charged LAS energies")
         self.e_tot_supercell, self.si = diagonalize(self.ham, self.ovlp)
@@ -565,8 +661,10 @@ class KLASSI(lib.StreamObject):
         """Return total <S^2> and effective multiplicity for each SI column.
 
         Defaults to the full-space roots; optional si uses the same LAS basis.
-        S^2 preserves every fragment's electron count, so its matrix is
-        diagonal in this one-charged-state-per-cell basis. Each product has
+        S^2 preserves every fragment's electron count, so it does not couple
+        different charged cells. It is also diagonal in the roots of one cell:
+        they are orthogonal and share the CI vectors of all other cells, and a
+        spin flip between two cells changes their M_S. Each product has
         <S^2> = sum_f S_f(S_f+1) + 2 sum_{f<g} M_f M_g.
         """
         if si is None:
@@ -575,6 +673,8 @@ class KLASSI(lib.StreamObject):
             raise ValueError("run kLASSI before evaluating the root spins")
         smults = np.array([[box.fcisolvers[0].smult for box in state.fciboxes]
                            for state in self.charged_states])
+        if not self.trans_symm:
+            smults = np.tile(smults, (self.nroots, 1))
         ms = (self.nelec_frs[:, :, 0] - self.nelec_frs[:, :, 1]).T / 2
         # Translating permutes local multiplicities and preserves their sum.
         local_s2 = ((smults ** 2 - 1) / 4).sum(axis=1)

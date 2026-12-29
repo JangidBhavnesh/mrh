@@ -18,7 +18,8 @@ Why this is possible
     integral is screened or neglected.
 
 What is supported
-    * One added electron or one hole (charge -1 or +1), one root per cell.
+    * One added electron or one hole (charge -1 or +1).
+    * Several CI roots of the charged cell (nroots), with all other cells frozen.
     * Neutral references from kLASCI or kLASSCF, also kLASSCF(trans_sym=True).
     * kernel, kernel_kpts, spin_square, the translation checks, and the active
       1-RDMs (make_rdm1, make_rdm1s).
@@ -31,7 +32,7 @@ What is not supported
     * Neutral charge-transfer states. They have their own class,
       KLASSINeutralCTTransSymm in klassi_neutral_transsym.py, because up to four
       cells differ and the two integral types above are not enough.
-    * Several local roots or several charged spin channels per cell.
+    * Several charged spin channels per cell.
     * Shifted or incomplete k-meshes, and active orbitals that translate with
       more than a scalar phase. These are rejected.
 """
@@ -357,9 +358,10 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
 
 
 class CellTransition:
-    """Local transition tensors of <0|O|d> for two charged product states.
+    """Local transition tensors of <i,0|O|j,d> for two charged product states.
 
-    State d is state 0 moved by the lattice vector of cell d. O is either
+    State (j,d) has local root j and is moved by the lattice vector of cell d;
+    i and j are the arguments bra and ket. O is either
     a^+_s a_s or the opposite-spin pair operator a^+_s a^+_o a_o a_s, where o is
     the spin opposite to s. The second one gives the on-top pair density. Pairs
     of equal spin vanish at a single point. A term that flips the spin of a cell
@@ -369,6 +371,10 @@ class CellTransition:
     d = 0 (no electron moves):
         dm1s : (2, nk, n, n), <p^+ q> of every cell
         dm2ab : (nk, n, n, n, n), one-cell <p^+_a r^+_b s_b q_a> as [f,p,q,r,s]
+        spectators : None for i = j. Two roots i != j are orthogonal on the charged
+            cell and equal elsewhere, so an operator must act on the charged cell.
+            Then dm1s and dm2ab are zero on all other cells, and spectators has
+            the dm1s of these cells, (2, nk, n, n), zero on the charged cell.
     d != 0 (one electron moves to cell x from cell y):
         x, y, spin : the bra has one more electron of this spin on x and one less
             on y. spin is None if the states differ by more than one electron
@@ -386,13 +392,15 @@ class CellTransition:
                                 + create3 * destroy + create * destroy3
     """
 
-    def __init__(self, lsi, d):
+    def __init__(self, lsi, d, bra=0, ket=0):
         nkpts, n = lsi.nkpts, int(lsi.ncas_sub[0])
-        self.d = d
+        self.d, self.bra, self.ket = d, bra, ket
+        self.spectators = None
+        bra, ket = bra * nkpts, ket * nkpts + d
         transition = CellPairTransition(
-            [np.asarray(row[0], dtype=complex) for row in lsi.ci],
-            [np.asarray(row[d], dtype=complex) for row in lsi.ci],
-            lsi.ncas_sub, lsi.nelec_frs[:, 0], lsi.nelec_frs[:, d])
+            [np.asarray(row[bra], dtype=complex) for row in lsi.ci],
+            [np.asarray(row[ket], dtype=complex) for row in lsi.ci],
+            lsi.ncas_sub, lsi.nelec_frs[:, bra], lsi.nelec_frs[:, ket])
         local = transition.local_tensor
         if d == 0:
             self.dm1s = np.array([[local(f, [(s, True), (s, False)])
@@ -400,9 +408,16 @@ class CellTransition:
             self.dm2ab = np.array([
                 local(f, [(0, True), (1, True), (1, False), (0, False)])
                 for f in range(nkpts)]).transpose(0, 1, 4, 2, 3)
+            if self.bra != self.ket:
+                charged = lsi.charged_states[0].ref_cell
+                others = np.arange(nkpts) != charged
+                self.spectators = self.dm1s.copy()
+                self.spectators[:, charged] = 0
+                self.dm1s[:, others] = 0
+                self.dm2ab[others] = 0
             return
 
-        change = lsi.nelec_frs[:, 0] - lsi.nelec_frs[:, d]
+        change = lsi.nelec_frs[:, bra] - lsi.nelec_frs[:, ket]
         self.spin = None
         if abs(change).sum() != 2:
             return
@@ -441,14 +456,16 @@ class KLASSITransSymm(KLASSI):
     also be a kLASSCF(trans_sym=True) object. See the note at the top of this
     module for what is and is not supported.
 
-    One charged product is optimized and translated to all cells. The first row
-    of H and S is built from CellPairERIs and gives all other rows by
+    One charged product is optimized and translated to all cells. With nroots > 1
+    the same is done for the lowest nroots CI roots of the charged cell. The rows
+    of H and S for cell zero are built from CellPairERIs and give all other rows by
     translation. verbose >= DEBUG computes every element independently.
     """
 
     def __init__(self, las, charge=1, charged_spin=None, charged_spin_mult=None, *,
-                 trans_symm=True):
-        super().__init__(las, charge, charged_spin, charged_spin_mult, trans_symm=trans_symm)
+                 trans_symm=True, nroots=1):
+        super().__init__(las, charge, charged_spin, charged_spin_mult,
+                         trans_symm=trans_symm, nroots=nroots)
         if not self.trans_symm:
             raise ValueError("KLASSITransSymm requires trans_symm=True; use KLASSI otherwise")
 
@@ -461,13 +478,16 @@ class KLASSITransSymm(KLASSI):
             charged_spin=self.charged_spin, charged_spin_mult=self.charged_spin_mult,
             trans_symm=True, factory=factory)
 
-    def _build_hamiltonian(self):
+    def _get_integrals(self):
         # The charged k-LASCI has already built the integrals of these orbitals.
         state, = self.charged_states
         h1, ecore = state.h1e_for_cas(mo_coeff=self.mo_coeff)
-        element = cell_pair_matrix_element(
-            h1, state.get_h2cas(self.mo_coeff), self.ci, self.nelec_frs, ecore)
+        eris = state.get_h2cas(self.mo_coeff)
         state.eris = None
+        return ecore, h1, eris
+
+    def _build_hamiltonian(self, ecore, h1, eris):
+        element = cell_pair_matrix_element(h1, eris, self.ci, self.nelec_frs, ecore)
         return _build_translated_matrices(
             element, self._las.kmesh, self.nelec_frs.shape[1],
             self.verbose >= lib.logger.DEBUG)

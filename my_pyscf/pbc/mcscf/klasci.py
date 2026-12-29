@@ -1044,7 +1044,7 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
         """Return independent copies of the translated CI arrays."""
         return self.get_translated_states()
 
-    def get_translated_states(self, *, copy=True):
+    def get_translated_states(self, *, copy=True, ci=None, e_tot=None):
         """Return translated products in cell order after a converged kernel.
 
         Each state supplies one 2D CI vector and one alpha/beta count per
@@ -1052,10 +1052,15 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
         the destination charge cell. Energies are in Hartree per cell.
         With copy=False, unchanged CI vectors share read-only storage with the
         reference. A nontrivial product phase requires one new vector.
+        ci (one 2D vector per fragment) and e_tot replace the optimized product,
+        for example by one with another local root on the charged cell.
         """
         if self.ci is None or not self.converged:
             raise RuntimeError("run a converged charged k-LASCI kernel before translating states")
-        ci = [fragment[0] for fragment in self.ci]
+        if ci is None:
+            ci = [fragment[0] for fragment in self.ci]
+        if e_tot is None:
+            e_tot = self.e_tot
         if self.nroots != 1 or any(vector.ndim != 2 for vector in ci):
             raise ValueError("charged translations require a single LAS product root")
         nelec = self.get_nelec_frs()[:, 0]
@@ -1071,7 +1076,7 @@ class PBCLASCIChargedTransSymm(PBCLASCINoSymm):
                 vectors[target] = vectors[target] * phase
                 if not copy:
                     vectors[target].flags.writeable = False
-            states.append(TranslatedChargedState(target, tuple(vectors), counts, self.e_tot))
+            states.append(TranslatedChargedState(target, tuple(vectors), counts, e_tot))
         return tuple(states)
 
 
