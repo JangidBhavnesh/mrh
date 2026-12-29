@@ -8,7 +8,10 @@ from scipy import linalg
 
 from pyscf.pbc import gto, scf
 
+from pyscf import lib
+
 from mrh.my_pyscf.pbc import mcpdft, mcscf
+from mrh.my_pyscf.pbc.mcpdft import klaspdft_transsym, klassipdft_transsym
 from mrh.my_pyscf.pbc.mcpdft.klassipdft_transsym import (
     MomentumStates, kLASSIPDFTTransSymm,
 )
@@ -27,6 +30,8 @@ from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 # Test-5: Wrong inputs, fully translated functionals, and different exchange and
 #         correlation hybrid fractions raise clear errors.
 # Test-6: Tests 1 and 2 also hold for several local roots per cell.
+# Test-7: Real products of orbital pairs give the complex result.
+# Test-8: On-top energies do not depend on the number of threads or the grid blocks.
 
 chain = sheet = n2 = None
 
@@ -183,6 +188,34 @@ class KnownValues(unittest.TestCase):
 
     def test_energies_roots_n2(self):
         self.check_roots(n2, "tPBE0", 3, charge=1)
+
+    def test_real_orbital_pairs(self):
+        rng = np.random.default_rng(9)
+        n = 4
+        orbitals, tensor, local = (
+            rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+            for shape in ((6, 3, n), (n * n, 5), (n * n, n * n)))
+        expected = np.einsum("gfp,gfq->gfpq", orbitals.conj(), orbitals).reshape(6, 3, -1)
+        pairs = klassipdft_transsym._pair_products(orbitals)
+        self.assertEqual(pairs.dtype, float)
+        np.testing.assert_allclose(
+            klassipdft_transsym._real_product(pairs, klassipdft_transsym._real_pairs(tensor)),
+            expected @ tensor, atol=1e-12, rtol=0)
+        local_real = klassipdft_transsym._real_pairs(klassipdft_transsym._real_pairs(local).T)
+        np.testing.assert_allclose(
+            np.einsum("gfp,pq,gfq->gf", pairs, local_real, pairs),
+            np.einsum("gfp,pq,gfq->gf", expected, local, expected), atol=1e-11, rtol=0)
+
+    def test_threads_and_grid_blocks(self):
+        lsi = mcscf.KLASSITransSymm(chain, charge=1, nroots=2)
+        lsi.kernel()
+        energies = []
+        for nthreads, block in ((1, 10**6), (1, 100), (4, 37)):
+            with lib.with_omp_threads(nthreads), \
+                    patch.object(klaspdft_transsym, "GRID_BLOCK", block):
+                energies.append(mcpdft.KLASSI(lsi, "tPBE", grids_level=0).kernel()[1])
+        for energy in energies[1:]:
+            np.testing.assert_allclose(energy, energies[0], atol=1e-11, rtol=0)
 
     def test_momentum_selection(self):
         expected, actual = run_pair(chain, charge=1)
