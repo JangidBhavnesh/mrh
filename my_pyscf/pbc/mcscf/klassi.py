@@ -14,7 +14,7 @@ from pyscf import lib
 from pyscf.fci import addons, cistring
 
 from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCINoSymm, kLASCI
-from mrh.my_pyscf.pbc.mcscf import klassi_trans
+from mrh.my_pyscf.pbc.mcscf import klassi_local, klassi_trans
 from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 
 
@@ -44,19 +44,58 @@ def _apply_local_operator_strings(ci, norb, nelec, operators):
 
 
 class _ProductTransition:
-    """Cache fragment transition tensors for one bra/ket product pair."""
+    """Cache fragment transition tensors for one bra/ket product pair.
 
-    def __init__(self, bra, ket, norb, nelec_bra, nelec_ket):
+    cache is a dict that can be shared between pairs. Its keys refer to the CI
+    arrays, so pairs with the same frozen CI vectors share their tensors.
+    """
+
+    def __init__(self, bra, ket, norb, nelec_bra, nelec_ket, cache=None):
         self.bra, self.ket = bra, ket
         self.norb = norb
         self.nelec_bra = np.asarray(nelec_bra)
         self.nelec_ket = np.asarray(nelec_ket)
-        self.cache = {}
+        self.cache = {} if cache is None else cache
+
+    def _key(self, frag, operators):
+        arrays = []
+        for vector in (self.bra[frag], self.ket[frag]):
+            vector = np.asarray(vector)
+            arrays += [vector.__array_interface__['data'][0], vector.shape,
+                       vector.strides, vector.dtype.str]
+        return (*arrays, *map(int, self.nelec_bra[frag]), *map(int, self.nelec_ket[frag]),
+                tuple(operators))
+
+    def _store(self, key, frag, tensor):
+        # Keep the CI arrays, so that their addresses in the key stay valid.
+        self.cache[key] = (tensor, self.bra[frag], self.ket[frag])
+
+    def prefetch(self, requests):
+        """Compute local tensors for (frag, operators) pairs, in parallel over all."""
+        missing = {}
+        for frag, operators in requests:
+            key = self._key(frag, operators)
+            if key not in self.cache:
+                missing[key] = (frag, tuple(operators))
+        tensors = klassi_local.local_tensors([
+            (self.bra[frag], self.ket[frag], int(self.norb[frag]),
+             tuple(map(int, self.nelec_bra[frag])), tuple(map(int, self.nelec_ket[frag])),
+             operators)
+            for frag, operators in missing.values()])
+        for (key, (frag, operators)), tensor in zip(missing.items(), tensors):
+            if tensor is None:
+                tensor = self._operator_string_tensor(frag, operators)
+            self._store(key, frag, tensor)
 
     def local_tensor(self, frag, operators):
-        key = (frag, tuple(operators))
-        if key in self.cache:
-            return self.cache[key]
+        """Return <bra|operators|ket> on one fragment, one axis per operator."""
+        key = self._key(frag, operators)
+        if key not in self.cache:
+            self.prefetch([(frag, operators)])
+        return self.cache[key][0]
+
+    def _operator_string_tensor(self, frag, operators):
+        """The same for any operator string, but slow and with much memory."""
         norb = self.norb[frag]
         nops = len(operators)
         split = nops // 2
@@ -72,7 +111,6 @@ class _ProductTransition:
         else:
             axes = (*range(split), *range(nops - 1, split - 1, -1))
             tensor = (left.conj() @ right.T).reshape((norb,) * nops).transpose(axes)
-        self.cache[key] = tensor
         return tensor
 
     def fermion_sign(self, operators):

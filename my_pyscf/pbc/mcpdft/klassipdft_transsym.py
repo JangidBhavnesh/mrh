@@ -65,12 +65,13 @@ class MomentumStates:
         # <j,0|O|i,-d> gives the complex conjugate of <i,0|O|j,d> after summing over
         # cells. Real part only: weights are doubled if these two are different.
         self.transitions, self.weights = [], []
+        cache = {}  # The uncharged cells have the same CI vectors for all roots.
         for d, i, j in np.ndindex(nkpts, nroots, nroots):
             reverse = (inverse[d], j, i)
             if (d, i, j) > reverse:
                 continue
             double = 1. if (d, i, j) == reverse else 2.
-            self.transitions.append(CellTransition(lsi, d, i, j))
+            self.transitions.append(CellTransition(lsi, d, i, j, cache))
             self.weights.append(double / nkpts * np.einsum(
                 'cs,cs->s', si[i].conj(), si[j][self.moved[d]]))
         active = np.asarray(lsi.mo_coeff)[:, :, las.ncore:las.ncore + ncas]

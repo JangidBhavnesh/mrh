@@ -292,6 +292,12 @@ class CellPairTransition(_ProductTransition):
                    for sigma, tau in product(range(2), repeat=2))
 
 
+def _density_requests(cells):
+    """Overlaps and spin-separated 1-RDMs of the given cells, for prefetch."""
+    return [(f, operators) for f in cells
+            for operators in ((), ((0, True), (0, False)), ((1, True), (1, False)))]
+
+
 def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
     """Return a function giving (H, S) between two product states.
 
@@ -307,6 +313,7 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
     nelec_frs = np.asarray(nelec_frs)
     ci = [[np.asarray(c, dtype=complex) for c in row] for row in ci]
     h1 = np.asarray(h1).reshape(nkpts, ncas, nkpts, ncas)
+    cache = {}  # Many products have the same CI vectors on the uncharged cells.
 
     def move_two_electrons(transition, change, bra, ket):
         p, h, h2, p2, direct, crossed = ct_blocks(bra, ket)
@@ -324,13 +331,15 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
     def matrix_element(bra, ket):
         transition = CellPairTransition(
             [row[bra] for row in ci], [row[ket] for row in ci], ncas_sub,
-            nelec_frs[:, bra], nelec_frs[:, ket])
+            nelec_frs[:, bra], nelec_frs[:, ket], cache)
         change = nelec_frs[:, bra].sum(axis=1) - nelec_frs[:, ket].sum(axis=1)
         overlap = transition.contract(np.asarray(1.), [])
         value = ecore * overlap
         if not np.any(change):
             # The factor 1/2 cancels against the exchange of both electrons,
             # except when all four orbitals are on one cell.
+            if np.array_equal(nelec_frs[:, bra], nelec_frs[:, ket]):
+                transition.prefetch(_density_requests(range(nkpts)))
             for g in range(nkpts):
                 coulomb, exchange = eris.coulomb(g, g), eris.exchange(g, g)
                 value += transition.one_electron(h1[g, :, g], g, g)
@@ -346,6 +355,9 @@ def cell_pair_matrix_element(h1, eris, ci, nelec_frs, ecore=0, ct_blocks=None):
         # The bra has one more electron on cell c and one less on cell a.
         c, a = int(np.argmax(change)), int(np.argmin(change))
         coulomb, exchange = eris.coulomb(c, a), eris.exchange(c, a)
+        transition.prefetch(_density_requests(
+            f for f in range(nkpts) if f not in (c, a)
+            and np.array_equal(nelec_frs[f, bra], nelec_frs[f, ket])))
         value += transition.one_electron(h1[c, :, a], c, a)
         for f in range(nkpts):
             value += transition.two_electron(coulomb[f], c, a, f, f)
@@ -392,7 +404,8 @@ class CellTransition:
                                 + create3 * destroy + create * destroy3
     """
 
-    def __init__(self, lsi, d, bra=0, ket=0):
+    def __init__(self, lsi, d, bra=0, ket=0, cache=None):
+        # cache: dict shared by all CellTransitions of the same CI vectors
         nkpts, n = lsi.nkpts, int(lsi.ncas_sub[0])
         self.d, self.bra, self.ket = d, bra, ket
         self.spectators = None
@@ -400,21 +413,23 @@ class CellTransition:
         transition = CellPairTransition(
             [np.asarray(row[bra], dtype=complex) for row in lsi.ci],
             [np.asarray(row[ket], dtype=complex) for row in lsi.ci],
-            lsi.ncas_sub, lsi.nelec_frs[:, bra], lsi.nelec_frs[:, ket])
+            lsi.ncas_sub, lsi.nelec_frs[:, bra], lsi.nelec_frs[:, ket], cache)
         local = transition.local_tensor
         if d == 0:
-            self.dm1s = np.array([[local(f, [(s, True), (s, False)])
-                                   for f in range(nkpts)] for s in range(2)])
-            self.dm2ab = np.array([
-                local(f, [(0, True), (1, True), (1, False), (0, False)])
-                for f in range(nkpts)]).transpose(0, 1, 4, 2, 3)
+            density = [((s, True), (s, False)) for s in range(2)]
+            pair_density = ((0, True), (1, True), (1, False), (0, False))
+            transition.prefetch([(f, ops) for f in range(nkpts) for ops in density])
+            self.dm1s = np.array([[local(f, ops) for f in range(nkpts)] for ops in density])
+            cells = range(nkpts)
             if self.bra != self.ket:
                 charged = lsi.charged_states[0].ref_cell
-                others = np.arange(nkpts) != charged
+                cells = [charged]
                 self.spectators = self.dm1s.copy()
                 self.spectators[:, charged] = 0
-                self.dm1s[:, others] = 0
-                self.dm2ab[others] = 0
+                self.dm1s[:, np.arange(nkpts) != charged] = 0
+            self.dm2ab = np.zeros((nkpts,) + (n,) * 4, dtype=complex)
+            for f in cells:
+                self.dm2ab[f] = local(f, pair_density).transpose(0, 3, 1, 2)
             return
 
         change = lsi.nelec_frs[:, bra] - lsi.nelec_frs[:, ket]
@@ -434,6 +449,10 @@ class CellTransition:
                 [first, (cell, 1 - spin, True, 2), (cell, 1 - spin, False, 3), last])
 
         others = [f for f in range(nkpts) if f not in (x, y)]
+        transition.prefetch(
+            [(f, ops) for f in others for ops in ([], pair)]
+            + [(x, [(spin, True)]), (x, [(spin, True)] + pair),
+               (y, [(spin, False)]), (y, pair + [(spin, False)])])
         overlaps = np.array([local(f, []).item() for f in others], dtype=complex)
         self.overlap = np.prod(overlaps)
         self.create = hop_sign * local(x, [(spin, True)])
