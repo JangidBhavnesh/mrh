@@ -31,10 +31,10 @@ import numpy as np
 from pyscf.lib import logger
 
 from mrh.my_pyscf.pbc.mcpdft import _dms
+from mrh.my_pyscf.pbc.mcpdft.klaspdft_transsym import energy_ot, get_cell_phases
 from mrh.my_pyscf.pbc.mcpdft.klassipdft import kLASSIPDFT
 from mrh.my_pyscf.pbc.mcscf.klassi_transsym import CellTransition, KLASSITransSymm
 from mrh.my_pyscf.pbc.util.transym import TranslationSymm
-from mrh.my_pyscf.pbc.util.wannier import get_wannier_orbs
 
 # Author: Bhavnesh Jangid
 
@@ -66,9 +66,7 @@ class MomentumStates:
             np.einsum('cs,cs->s', si.conj(), si[self.moved[d]])
             for d in distances]) * double[:, None] / nkpts
         active = np.asarray(lsi.mo_coeff)[:, :, las.ncore:las.ncore + ncas]
-        phase = get_wannier_orbs(las._scf, las.kmesh, active)[-1]
-        phase = phase.reshape(nkpts, ncas, nkpts, ncas)
-        self.phase = np.einsum('kafa->kf', phase) / ncas
+        self.phase = get_cell_phases(las, active)
 
     def make_casdm1s_kpts(self):
         """Return active 1-RDMs <q^+ p>, shape (nstates, 2, nk, n, n)."""
@@ -196,47 +194,7 @@ class kLASSIPDFTTransSymm(kLASSIPDFT):
 
     def _energy_ot(self, states, casdm1s, dm1s):
         """On-top energies per cell for all states, from one loop over the grid."""
-        ot, lsi = self.otfnal, self.lsi
-        energies = np.zeros(states.nstates)
-        if ot.xctype == 'HF':
-            return energies
-        if ot.Pi_deriv > 0:
-            raise NotImplementedError("fully translated functionals need the gradient "
-                                      "of the on-top pair density")
-        ni, nkpts, n = ot._numint, lsi.nkpts, states.ncas
+        lsi = self.lsi
         ncore = lsi._las.ncore
-        active = np.asarray(lsi.mo_coeff)[:, :, ncore:ncore + n]
-        nao = active.shape[1]
-        evaluators = [[ni._gen_rho_evaluator(ot.cell, dm, 1, False)[0] for dm in spins]
-                      for spins in dm1s]
-        # Products of two orbitals on a grid point: nk*n*n complex numbers
-        rows = max(1, min(4096, int(.25e6 * lsi.max_memory / (32 * nkpts * n**2))))
-        for ao_k1, ao_k2, mask, weight, _ in ni.block_loop(
-                ot.cell, ot.grids, nao, deriv=ot.dens_deriv, kpts=np.asarray(ot.kpts),
-                max_memory=lsi.max_memory):
-            ao = np.asarray(ao_k2)
-            if ao.ndim == 4:
-                ao = ao[:, 0]
-            bloch = np.stack([ao[k] @ active[k] for k in range(nkpts)])
-            pair_density = np.empty((states.nstates, len(weight)))
-            for start in range(0, len(weight), rows):
-                points = slice(start, start + rows)
-                wannier = np.einsum('kgp,kf->gfp', bloch[:, points], states.phase,
-                                    optimize=True) / np.sqrt(nkpts)
-                pair_density[:, points] = states.ontop_density(wannier)
-            for state, make_rho in enumerate(evaluators):
-                rho = np.asarray([make(0, ao_k1, mask, ot.xctype).real for make in make_rho])
-                density = rho[:, 0] if rho.ndim == 3 else rho
-                # Active density of each spin, as part of the total density
-                spin_active = np.asarray([
-                    np.einsum('kgp,kpq,kgq->g', bloch, dm, bloch.conj(), optimize=True).real
-                    for dm in casdm1s[state]]) / nkpts
-                # Core electrons are uncorrelated: only active pairs differ from
-                # the product of the spin densities.
-                pi = density[0] * density[1] - spin_active[0] * spin_active[1]
-                pi = pi + pair_density[state]
-                if rho.ndim == 2:
-                    rho = rho[:, None]
-                energies[state] += ot.eval_ot(
-                    rho, pi[None], dderiv=0, weights=weight)[0].dot(weight)
-        return energies
+        active = np.asarray(lsi.mo_coeff)[:, :, ncore:ncore + states.ncas]
+        return energy_ot(self.otfnal, states, active, casdm1s, dm1s, lsi.max_memory)
